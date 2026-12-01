@@ -24,7 +24,6 @@ async fn axiom_logs_put_data() {
     let cx = SinkContext::default();
 
     let config = AxiomConfig {
-        allow_internal_destinations: true,
         endpoint: UrlOrRegion {
             url: Some(url.clone()),
             region: None,

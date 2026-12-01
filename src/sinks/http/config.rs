@@ -185,7 +185,84 @@ impl HttpSinkConfig {
         let (framer, serializer) = self.encoding.build(SinkType::MessageBased)?;
         Ok(Encoder::<Framer>::new(framer, serializer))
     }
+}
 
+impl GenerateConfig for HttpSinkConfig {
+    fn generate_config() -> toml::Value {
+        toml::from_str(
+            r#"uri = "https://10.22.212.22:9000/endpoint"
+            encoding.codec = "json""#,
+        )
+        .unwrap()
+    }
+}
+
+async fn healthcheck(
+    uri: UriSerde,
+    auth: Option<Auth>,
+    client: HttpClient,
+    cx: SinkContext,
+) -> crate::Result<()> {
+    let auth = auth.choose_one(&uri.auth)?;
+    let uri = uri.with_default_parts();
+    let mut request = Request::head(&uri.uri).body(Body::empty()).unwrap();
+
+    if let Some(auth) = auth {
+        auth.apply(&mut request);
+    }
+
+    let response = client.send(request).await?;
+    let status = response.status();
+
+    if status.is_client_error() || status.is_server_error() {
+        let msg = Value::from(format!(
+            "Error returned from destination with status code: {status}",
+        ));
+        user_log_error!(cx.mezmo_ctx, msg);
+    }
+
+    match status {
+        StatusCode::OK => Ok(()),
+        status => Err(HealthcheckError::UnexpectedStatus { status }.into()),
+    }
+}
+
+pub(super) fn validate_headers(
+    headers: &BTreeMap<String, String>,
+    configures_auth: bool,
+) -> crate::Result<BTreeMap<OrderedHeaderName, HeaderValue>> {
+    let headers = crate::sinks::util::http::validate_headers(headers)?;
+
+    for name in headers.keys() {
+        if configures_auth && name.inner() == AUTHORIZATION {
+            return Err("Authorization header can not be used with defined auth options".into());
+        }
+    }
+
+    Ok(headers)
+}
+
+pub(super) fn validate_payload_wrapper(
+    payload_prefix: &str,
+    payload_suffix: &str,
+    encoder: &Encoder<Framer>,
+) -> crate::Result<(String, String)> {
+    let payload = [payload_prefix, "{}", payload_suffix].join("");
+    match (
+        encoder.serializer(),
+        encoder.framer(),
+        serde_json::from_str::<serde_json::Value>(&payload),
+    ) {
+        (
+            Serializer::Json(_),
+            Framer::CharacterDelimited(CharacterDelimitedEncoder { delimiter: b',' }),
+            Err(_),
+        ) => Err("Payload prefix and suffix wrapper must produce a valid JSON object.".into()),
+        _ => Ok((payload_prefix.to_owned(), payload_suffix.to_owned())),
+    }
+}
+
+impl HttpSinkConfig {
     /// Builds the sink on `client`, which also runs the health check.
     pub(super) async fn build_with_client(
         &self,
@@ -311,81 +388,6 @@ impl HttpSinkConfig {
         );
 
         Ok((VectorSink::from_event_streamsink(sink), healthcheck))
-    }
-}
-
-impl GenerateConfig for HttpSinkConfig {
-    fn generate_config() -> toml::Value {
-        toml::from_str(
-            r#"uri = "https://10.22.212.22:9000/endpoint"
-            encoding.codec = "json""#,
-        )
-        .unwrap()
-    }
-}
-
-async fn healthcheck(
-    uri: UriSerde,
-    auth: Option<Auth>,
-    client: HttpClient,
-    cx: SinkContext,
-) -> crate::Result<()> {
-    let auth = auth.choose_one(&uri.auth)?;
-    let uri = uri.with_default_parts();
-    let mut request = Request::head(&uri.uri).body(Body::empty()).unwrap();
-
-    if let Some(auth) = auth {
-        auth.apply(&mut request);
-    }
-
-    let response = client.send(request).await?;
-    let status = response.status();
-
-    if status.is_client_error() || status.is_server_error() {
-        let msg = Value::from(format!(
-            "Error returned from destination with status code: {status}",
-        ));
-        user_log_error!(cx.mezmo_ctx, msg);
-    }
-
-    match status {
-        StatusCode::OK => Ok(()),
-        status => Err(HealthcheckError::UnexpectedStatus { status }.into()),
-    }
-}
-
-pub(super) fn validate_headers(
-    headers: &BTreeMap<String, String>,
-    configures_auth: bool,
-) -> crate::Result<BTreeMap<OrderedHeaderName, HeaderValue>> {
-    let headers = crate::sinks::util::http::validate_headers(headers)?;
-
-    for name in headers.keys() {
-        if configures_auth && name.inner() == AUTHORIZATION {
-            return Err("Authorization header can not be used with defined auth options".into());
-        }
-    }
-
-    Ok(headers)
-}
-
-pub(super) fn validate_payload_wrapper(
-    payload_prefix: &str,
-    payload_suffix: &str,
-    encoder: &Encoder<Framer>,
-) -> crate::Result<(String, String)> {
-    let payload = [payload_prefix, "{}", payload_suffix].join("");
-    match (
-        encoder.serializer(),
-        encoder.framer(),
-        serde_json::from_str::<serde_json::Value>(&payload),
-    ) {
-        (
-            Serializer::Json(_),
-            Framer::CharacterDelimited(CharacterDelimitedEncoder { delimiter: b',' }),
-            Err(_),
-        ) => Err("Payload prefix and suffix wrapper must produce a valid JSON object.".into()),
-        _ => Ok((payload_prefix.to_owned(), payload_suffix.to_owned())),
     }
 }
 

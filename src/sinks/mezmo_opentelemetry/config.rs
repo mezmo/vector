@@ -237,7 +237,24 @@ impl OpentelemetrySinkConfig {
         };
         Ok(client)
     }
+}
 
+impl GenerateConfig for OpentelemetrySinkConfig {
+    fn generate_config() -> toml::Value {
+        toml::from_str(
+            r#"endpoint = "http://localhost:3100"
+            compression = "none""#,
+        )
+        .unwrap()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct OpentelemetryMetricConfig {
+    pub buckets: Vec<f64>,
+}
+
+impl OpentelemetrySinkConfig {
     /// Builds the sink on `client`.
     pub(super) async fn build_with_client(
         &self,
@@ -303,21 +320,6 @@ impl OpentelemetrySinkConfig {
             Box::pin(healthcheck),
         ))
     }
-}
-
-impl GenerateConfig for OpentelemetrySinkConfig {
-    fn generate_config() -> toml::Value {
-        toml::from_str(
-            r#"endpoint = "http://localhost:3100"
-            compression = "none""#,
-        )
-        .unwrap()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct OpentelemetryMetricConfig {
-    pub buckets: Vec<f64>,
 }
 
 #[async_trait]
