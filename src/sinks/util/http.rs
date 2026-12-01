@@ -588,8 +588,9 @@ impl<Req: Clone + Send + Sync + 'static> RetryLogic for HttpRetryLogic<Req> {
     type Request = Req;
     type Response = hyper::Response<Bytes>;
 
-    fn is_retriable_error(&self, _error: &Self::Error) -> bool {
-        true
+    fn is_retriable_error(&self, error: &Self::Error) -> bool {
+        // A blocked address stays blocked, so retrying could only loop.
+        !matches!(error, HttpError::BlockedAddress { .. })
     }
 
     fn should_retry_response(&self, response: &Self::Response) -> RetryAction<Self::Request> {
@@ -644,8 +645,8 @@ where
     type Request = Req;
     type Response = Res;
 
-    fn is_retriable_error(&self, _error: &Self::Error) -> bool {
-        true
+    fn is_retriable_error(&self, error: &Self::Error) -> bool {
+        !matches!(error, HttpError::BlockedAddress { .. })
     }
 
     fn should_retry_response(&self, response: &Res) -> RetryAction<Req> {
@@ -1028,6 +1029,43 @@ mod test {
                 .should_retry_response(&response_501)
                 .is_not_retryable()
         );
+    }
+
+    /// A `CallRequest` error from a real connection attempt to a port nobody listens on.
+    async fn call_request_error() -> HttpError {
+        let (_guard, addr) = next_addr();
+        let request = Request::get(format!("http://{addr}/"))
+            .body(hyper::Body::empty())
+            .unwrap();
+        let error = HttpClient::new(None, &ProxyConfig::default())
+            .unwrap()
+            .send(request)
+            .await
+            .expect_err("nothing listens on the reserved port");
+        assert!(matches!(error, HttpError::CallRequest { .. }), "{error:?}");
+        error
+    }
+
+    fn blocked_address_error() -> HttpError {
+        HttpError::BlockedAddress {
+            host: "127.0.0.1".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn util_http_retry_logic_does_not_retry_blocked_address() {
+        let logic = HttpRetryLogic::<()>::default();
+
+        assert!(!logic.is_retriable_error(&blocked_address_error()));
+        assert!(logic.is_retriable_error(&call_request_error().await));
+    }
+
+    #[tokio::test]
+    async fn util_http_status_retry_logic_does_not_retry_blocked_address() {
+        let logic = http_response_retry_logic::<()>();
+
+        assert!(!logic.is_retriable_error(&blocked_address_error()));
+        assert!(logic.is_retriable_error(&call_request_error().await));
     }
 
     #[tokio::test]

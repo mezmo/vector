@@ -72,6 +72,8 @@ pub mod metrics;
 pub mod mezmo_otel;
 #[cfg(test)]
 pub mod mock;
+#[cfg(test)]
+pub mod ssrf;
 
 #[macro_export]
 macro_rules! assert_downcast_matches {

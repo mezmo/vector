@@ -25,6 +25,7 @@ async fn build_sink(extra_config: &str) -> (std::net::SocketAddr, crate::sinks::
     let config = format!(
         r#"
                 uri = "http://{in_addr}/frames"
+                allow_internal_destinations = true
                 compression = "gzip"
                 framing.method = "newline_delimited"
                 encoding.codec = "json"
@@ -46,6 +47,7 @@ async fn build_text_encoding_sink(
     let config = format!(
         r#"
             uri = "http://{in_addr}/frames"
+            allow_internal_destinations = true
             compression = "gzip"
             framing.method = "newline_delimited"
             encoding.codec = "text"

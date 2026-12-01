@@ -97,6 +97,7 @@ type = "http"
 inputs = ["in"]
 encoding.codec = "json"
 uri = "http://{address2}/"
+allow_internal_destinations = true
 "#,
         ),
         Format::Toml,

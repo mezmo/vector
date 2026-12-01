@@ -575,6 +575,7 @@ mod test {
     async fn test_opentelemetry_sink_log_endpoint() {
         let config = indoc! {r#"
             endpoint = "opentelemetry-endpoint"
+            allow_internal_destinations = true
             compression = "gzip"
             [request.headers]
             Auth = "token:thing_and-stuff"
@@ -701,6 +702,7 @@ mod test {
     async fn test_opentelemetry_sink_trace_endpoint() {
         let config = indoc! {r#"
             endpoint = "opentelemetry-endpoint"
+            allow_internal_destinations = true
             compression = "gzip"
             [request.headers]
             Auth = "token:thing_and-stuff"
@@ -795,6 +797,7 @@ mod test {
     async fn test_opentelemetry_sink_metric_endpoint_otlp_events() {
         let config = indoc! {r#"
             endpoint = "opentelemetry-endpoint"
+            allow_internal_destinations = true
             compression = "gzip"
             [request.headers]
             Auth = "token:thing_and-stuff"
@@ -906,6 +909,7 @@ mod test {
     async fn test_opentelemetry_sink_metric_endpoint_not_otlp_events() {
         let config = indoc! {r#"
             endpoint = "opentelemetry-endpoint"
+            allow_internal_destinations = true
             compression = "gzip"
         "#};
 
@@ -980,6 +984,7 @@ mod test {
     async fn test_opentelemetry_sink_metric_endpoint_mixed_events() {
         let config = indoc! {r#"
             endpoint = "opentelemetry-endpoint"
+            allow_internal_destinations = true
             compression = "gzip"
         "#};
 
@@ -1083,6 +1088,7 @@ mod test {
     async fn test_opentelemetry_sink_metric_endpoint_summary_events() {
         let config = indoc! {r#"
             endpoint = "opentelemetry-endpoint"
+            allow_internal_destinations = true
             compression = "gzip"
         "#};
 

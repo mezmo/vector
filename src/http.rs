@@ -17,7 +17,7 @@ use http::{
 use hyper::{
     body::{Body, HttpBody},
     client,
-    client::{Client, HttpConnector},
+    client::Client,
 };
 use hyper_openssl::HttpsConnector;
 use hyper_proxy::ProxyConnector;
@@ -40,7 +40,7 @@ use crate::{
     config::ProxyConfig,
     internal_events::{HttpServerRequestReceived, HttpServerResponseSent, http_client},
     mezmo::user_trace::UserLoggingError,
-    ssrf::GuardedResolver,
+    ssrf::{BlockedAddressError, GuardMode, GuardPolicy, GuardedConnector, GuardedResolver},
     tls::{MaybeTlsSettings, TlsError, tls_connector_builder},
 };
 
@@ -105,20 +105,16 @@ impl UserLoggingError for HttpError {
 
 pub type HttpClientFuture = <HttpClient as Service<http::Request<Body>>>::Future;
 
-/// The connector every `HttpClient` is built on.
-///
-/// `GuardedResolver` is always in the stack so that guarded and unguarded clients share
-/// one type; whether it actually filters is a runtime flag. See [`crate::ssrf`].
-pub type VectorHttpConnector = HttpConnector<GuardedResolver>;
+/// The connector every `HttpClient` is built on. Guarded and unguarded clients share this
+/// one type; the guard mode is a runtime setting. See [`crate::ssrf`].
+pub type VectorHttpConnector = GuardedConnector;
 type HttpProxyConnector = ProxyConnector<HttpsConnector<VectorHttpConnector>>;
 
 pub struct HttpClient<B = Body> {
     client: Client<HttpProxyConnector, B>,
-    user_agent: HeaderValue,
+    guard: GuardPolicy,
     proxy_connector: HttpProxyConnector,
-    /// Whether to reject requests whose URI is an IP literal in a restricted range.
-    /// Names are handled by the resolver inside `client`; literals never reach it.
-    ssrf_guard: bool,
+    user_agent: HeaderValue,
 }
 
 impl<B> HttpClient<B>
@@ -136,22 +132,46 @@ where
 
     /// Builds a client for endpoints that come from user configuration.
     ///
-    /// Connections to loopback, link-local, private, and reserved addresses are rejected
-    /// at resolution time, which is what makes this resistant to DNS rebinding: the
-    /// address that gets validated is the address that gets dialed. Use this for any
-    /// component whose destination URL is attacker-controlled. Do not use it for internal
-    /// plumbing (the `mezmo` sink talks to a ClusterIP, for example), which
+    /// Connections to loopback, link-local, private, and reserved addresses are rejected.
+    /// A hostname is checked at resolution time, which is what makes this resistant to DNS
+    /// rebinding: the address that gets validated is the address that gets dialed. An IP
+    /// literal is checked in the connector before dialing. Both checks apply to every
+    /// connection the client opens, including the one to a proxy. On a local-deploy agent
+    /// the guard is [`GuardMode::Off`]; see [`crate::ssrf::process_mode`].
+    ///
+    /// Use this for any component whose destination URL is attacker-controlled. Do not use
+    /// it for internal plumbing (the `mezmo` sink talks to a ClusterIP, for example), which
     /// legitimately needs to reach those ranges.
     pub fn new_guarded(
         tls_settings: impl Into<MaybeTlsSettings>,
         proxy_config: &ProxyConfig,
     ) -> Result<HttpClient<B>, HttpError> {
+        HttpClient::new_with_guard(tls_settings, proxy_config, GuardMode::Enforce)
+    }
+
+    /// Builds a client whose guard runs in `mode`, or [`GuardMode::Off`] on a local-deploy
+    /// agent. See [`crate::ssrf::process_mode`].
+    pub fn new_with_guard(
+        tls_settings: impl Into<MaybeTlsSettings>,
+        proxy_config: &ProxyConfig,
+        mode: GuardMode,
+    ) -> Result<HttpClient<B>, HttpError> {
         HttpClient::build(
             tls_settings,
             proxy_config,
             &mut Client::builder(),
-            SsrfGuard::Enabled,
+            GuardedResolver::new(crate::ssrf::process_mode(mode)),
         )
+    }
+
+    /// Builds a client on `resolver`, whose mode is used as given.
+    #[cfg(test)]
+    pub(crate) fn new_with_resolver(
+        tls_settings: impl Into<MaybeTlsSettings>,
+        proxy_config: &ProxyConfig,
+        resolver: GuardedResolver,
+    ) -> Result<HttpClient<B>, HttpError> {
+        HttpClient::build(tls_settings, proxy_config, &mut Client::builder(), resolver)
     }
 
     pub fn new_with_custom_client(
@@ -163,7 +183,7 @@ where
             tls_settings,
             proxy_config,
             client_builder,
-            SsrfGuard::Disabled,
+            GuardedResolver::new(GuardMode::Off),
         )
     }
 
@@ -171,10 +191,11 @@ where
         tls_settings: impl Into<MaybeTlsSettings>,
         proxy_config: &ProxyConfig,
         client_builder: &mut client::Builder,
-        guard: SsrfGuard,
+        resolver: GuardedResolver,
     ) -> Result<HttpClient<B>, HttpError> {
+        let guard = resolver.policy().clone();
         let proxy_connector =
-            build_proxy_connector_with_guard(tls_settings.into(), proxy_config, guard)?;
+            build_proxy_connector_with_resolver(tls_settings.into(), proxy_config, resolver)?;
         let client = client_builder.build(proxy_connector.clone());
 
         let version = crate::get_version();
@@ -184,9 +205,9 @@ where
 
         Ok(HttpClient {
             client,
-            user_agent,
+            guard,
             proxy_connector,
-            ssrf_guard: guard == SsrfGuard::Enabled,
+            user_agent,
         })
     }
 
@@ -197,17 +218,16 @@ where
         let span = tracing::info_span!("http");
         let _enter = span.enter();
 
-        // hyper dials an IP-literal URI directly without consulting the resolver, so the
-        // guard in the connector never sees it. Reject it here instead. There is no
-        // check-to-dial gap to worry about: with no name involved, the literal in the URI
-        // is what gets connected to.
-        if self.ssrf_guard
+        // The connector rejects a restricted literal too. Rejecting it here as well skips
+        // the request and warning events a doomed request would emit. A proxied request
+        // dials the proxy rather than the URI host, so it is left to the connector.
+        if self.guard.mode() == GuardMode::Enforce
             && let Some(host) = request.uri().host()
-            && let Ok(addr) = host.trim_start_matches('[').trim_end_matches(']').parse()
-            && crate::ssrf::is_blocked(addr)
+            && !self.is_proxied(request.uri())
+            && let Err(blocked) = self.guard.check_literal(host)
         {
             return Box::pin(std::future::ready(Err(HttpError::BlockedAddress {
-                host: host.to_owned(),
+                host: blocked.host().to_owned(),
             })));
         }
 
@@ -231,12 +251,22 @@ where
             let roundtrip = before.elapsed();
 
             // Handle the errors and extract the response.
-            let response = response_result
-                .inspect_err(|error| {
+            let response = match response_result {
+                Ok(response) => response,
+                Err(error) => {
+                    if let Some(blocked) = BlockedAddressError::find_in(&error) {
+                        return Err(HttpError::BlockedAddress {
+                            host: blocked.host().to_owned(),
+                        });
+                    }
                     // Emit the error into the internal events system.
-                    emit!(http_client::GotHttpWarning { error, roundtrip });
-                })
-                .context(CallRequestSnafu)?;
+                    emit!(http_client::GotHttpWarning {
+                        error: &error,
+                        roundtrip
+                    });
+                    return Err(HttpError::CallRequest { source: error });
+                }
+            };
 
             // Emit the response into the internal events system.
             emit!(http_client::GotHttpResponse {
@@ -248,6 +278,13 @@ where
         .instrument(span.clone().or_current());
 
         Box::pin(fut)
+    }
+
+    fn is_proxied(&self, uri: &Uri) -> bool {
+        self.proxy_connector
+            .proxies()
+            .iter()
+            .any(|proxy| proxy.intercept().matches(uri))
     }
 
     fn maybe_add_proxy_headers(&self, request: &mut Request<B>) {
@@ -266,19 +303,23 @@ pub fn build_proxy_connector(
     tls_settings: MaybeTlsSettings,
     proxy_config: &ProxyConfig,
 ) -> Result<ProxyConnector<HttpsConnector<VectorHttpConnector>>, HttpError> {
-    build_proxy_connector_with_guard(tls_settings, proxy_config, SsrfGuard::Disabled)
+    build_proxy_connector_with_resolver(
+        tls_settings,
+        proxy_config,
+        GuardedResolver::new(GuardMode::Off),
+    )
 }
 
-fn build_proxy_connector_with_guard(
+fn build_proxy_connector_with_resolver(
     tls_settings: MaybeTlsSettings,
     proxy_config: &ProxyConfig,
-    guard: SsrfGuard,
+    resolver: GuardedResolver,
 ) -> Result<ProxyConnector<HttpsConnector<VectorHttpConnector>>, HttpError> {
     // Create dedicated TLS connector for the proxied connection with user TLS settings.
     let tls = tls_connector_builder(&tls_settings)
         .context(BuildTlsConnectorSnafu)?
         .build();
-    let https = build_tls_connector_with_guard(tls_settings, guard)?;
+    let https = build_tls_connector_with_resolver(resolver, tls_settings)?;
     let mut proxy = ProxyConnector::new(https).unwrap();
     // Make proxy connector aware of user TLS settings by setting the TLS connector:
     // https://github.com/vectordotdev/vector/issues/13683
@@ -292,16 +333,14 @@ fn build_proxy_connector_with_guard(
 pub fn build_tls_connector(
     tls_settings: MaybeTlsSettings,
 ) -> Result<HttpsConnector<VectorHttpConnector>, HttpError> {
-    build_tls_connector_with_guard(tls_settings, SsrfGuard::Disabled)
+    build_tls_connector_with_resolver(GuardedResolver::new(GuardMode::Off), tls_settings)
 }
 
-fn build_tls_connector_with_guard(
+fn build_tls_connector_with_resolver(
+    resolver: GuardedResolver,
     tls_settings: MaybeTlsSettings,
-    guard: SsrfGuard,
 ) -> Result<HttpsConnector<VectorHttpConnector>, HttpError> {
-    let mut http =
-        HttpConnector::new_with_resolver(GuardedResolver::new(guard == SsrfGuard::Enabled));
-    http.enforce_http(false);
+    let http = GuardedConnector::from(resolver);
 
     let tls = tls_connector_builder(&tls_settings).context(BuildTlsConnectorSnafu)?;
     let mut https = HttpsConnector::with_connector(http, tls).context(MakeHttpsConnectorSnafu)?;
@@ -356,9 +395,9 @@ impl<B> Clone for HttpClient<B> {
     fn clone(&self) -> Self {
         Self {
             client: self.client.clone(),
-            user_agent: self.user_agent.clone(),
+            guard: self.guard.clone(),
             proxy_connector: self.proxy_connector.clone(),
-            ssrf_guard: self.ssrf_guard,
+            user_agent: self.user_agent.clone(),
         }
     }
 }
@@ -806,16 +845,30 @@ pub type QueryParameters = HashMap<String, QueryParameterValue>;
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
+    use std::{
+        collections::VecDeque,
+        convert::Infallible,
+        net::{IpAddr, Ipv4Addr},
+        sync::{Mutex, atomic::Ordering},
+    };
 
-    use hyper::{Server, server::conn::AddrStream, service::make_service_fn};
+    use hyper::{
+        Server, client::connect::dns::Name, server::conn::AddrStream, service::make_service_fn,
+    };
     use proptest::prelude::*;
     use tower::ServiceBuilder;
 
     use super::*;
-    use crate::test_util::{
-        addr::{PortGuard, next_addr},
-        wait_for_tcp,
+    use crate::{
+        test_util::{
+            addr::{PortGuard, next_addr},
+            ssrf::{
+                CountingServer, blocked_total, loopback_is_public, spawn_connect_proxy,
+                spawn_tls_server, would_block_total,
+            },
+            wait_for_tcp,
+        },
+        tls::TlsConfig,
     };
 
     /// Serves 200 on a loopback address. Stands in for any internal service a
@@ -833,6 +886,19 @@ mod tests {
         });
         wait_for_tcp(addr).await;
         (guard, addr)
+    }
+
+    fn get(uri: &str) -> Request<Body> {
+        Request::get(uri).body(Body::empty()).unwrap()
+    }
+
+    fn proxy_config(proxy: &str, no_proxy: &[&str]) -> ProxyConfig {
+        serde_json::from_value(serde_json::json!({
+            "http": proxy,
+            "https": proxy,
+            "no_proxy": no_proxy,
+        }))
+        .unwrap()
     }
 
     /// The whole error chain, since a connector failure surfaces nested inside
@@ -869,25 +935,101 @@ mod tests {
 
     #[tokio::test]
     async fn guarded_client_blocks_name_resolving_to_internal_address() {
-        let (_guard, addr) = spawn_loopback_server().await;
+        let server = CountingServer::spawn().await;
 
         // `localhost` resolves to loopback, which is the same thing a rebinding hostname
         // does at poll time: the connector asks the resolver, and the answer is internal.
         // Blocking here is what a save-time check cannot do.
-        let req = Request::get(format!("http://localhost:{}/", addr.port()))
-            .body(Body::empty())
-            .unwrap();
         let err = HttpClient::new_guarded(None, &ProxyConfig::default())
             .unwrap()
-            .send(req)
+            .send(get(&format!("http://localhost:{}/", server.port())))
             .await
             .expect_err("a name resolving to loopback must be blocked");
 
-        assert!(
-            error_chain(&err).contains("restricted ranges"),
-            "expected the resolver to reject, got: {}",
-            error_chain(&err)
-        );
+        match &err {
+            HttpError::BlockedAddress { host } => assert_eq!(host, "localhost"),
+            _ => panic!("expected BlockedAddress, got: {}", error_chain(&err)),
+        }
+        assert!(!err.is_retriable());
+        assert_eq!(server.accepted(), 0);
+    }
+
+    #[tokio::test]
+    async fn guarded_client_blocks_ip_literal_proxy() {
+        let proxy = CountingServer::spawn().await;
+        let proxy_config = proxy_config(&format!("http://{}", proxy.addr()), &[]);
+        let client = HttpClient::new_guarded(None, &proxy_config).unwrap();
+
+        // hyper dials an IP-literal proxy without asking the resolver, for both a plain
+        // HTTP request and an HTTPS `CONNECT` tunnel.
+        for uri in ["http://example.com/", "https://example.com/"] {
+            let err = client
+                .send(get(uri))
+                .await
+                .expect_err("a loopback proxy must be blocked");
+
+            match &err {
+                HttpError::BlockedAddress { host } => assert_eq!(host, "127.0.0.1"),
+                _ => panic!("{uri}: expected BlockedAddress, got: {}", error_chain(&err)),
+            }
+        }
+        assert_eq!(proxy.accepted(), 0);
+    }
+
+    #[tokio::test]
+    async fn guarded_client_blocks_proxy_name_resolving_to_internal_address() {
+        let proxy = CountingServer::spawn().await;
+        let proxy_config = proxy_config(&format!("http://localhost:{}", proxy.port()), &[]);
+
+        let err = HttpClient::new_guarded(None, &proxy_config)
+            .unwrap()
+            .send(get("http://example.com/"))
+            .await
+            .expect_err("a proxy resolving to loopback must be blocked");
+
+        match &err {
+            HttpError::BlockedAddress { host } => assert_eq!(host, "localhost"),
+            _ => panic!("expected BlockedAddress, got: {}", error_chain(&err)),
+        }
+        assert_eq!(proxy.accepted(), 0);
+    }
+
+    #[tokio::test]
+    async fn guarded_client_dials_no_proxy_host_directly_and_guards_it() {
+        let proxy = CountingServer::spawn().await;
+        let server = CountingServer::spawn().await;
+
+        // The proxy and the destination use different host spellings, so the host in the
+        // error shows which of the two was dialed.
+        let cases = [
+            (
+                format!("http://127.0.0.1:{}", proxy.port()),
+                "localhost",
+                format!("http://localhost:{}/", server.port()),
+                "localhost",
+            ),
+            (
+                format!("http://localhost:{}", proxy.port()),
+                "127.0.0.0/8",
+                format!("http://127.0.0.1:{}/", server.port()),
+                "127.0.0.1",
+            ),
+        ];
+
+        for (proxy_uri, no_proxy, uri, expected_host) in cases {
+            let err = HttpClient::new_guarded(None, &proxy_config(&proxy_uri, &[no_proxy]))
+                .unwrap()
+                .send(get(&uri))
+                .await
+                .expect_err("a no_proxy destination in a restricted range must be blocked");
+
+            match &err {
+                HttpError::BlockedAddress { host } => assert_eq!(host, expected_host),
+                _ => panic!("{uri}: expected BlockedAddress, got: {}", error_chain(&err)),
+            }
+        }
+        assert_eq!(proxy.accepted(), 0);
+        assert_eq!(server.accepted(), 0);
     }
 
     #[tokio::test]
@@ -931,6 +1073,212 @@ mod tests {
                 "a public endpoint must not be blocked by the guard, got: {chain}"
             );
         }
+    }
+
+    /// A fake lookup that returns each answer in turn. hyper replaces the port.
+    fn answers(
+        answers: Vec<Vec<IpAddr>>,
+    ) -> impl Fn(Name) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>> + Send + Sync + 'static
+    {
+        let answers = Mutex::new(VecDeque::from(answers));
+        move |_name| {
+            let answer = answers
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("an answer per lookup");
+            let addrs = answer
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, 0))
+                .collect();
+            Box::pin(std::future::ready(Ok(addrs)))
+        }
+    }
+
+    const LOOPBACK_V4: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    #[tokio::test]
+    async fn guarded_client_reaches_public_destination_directly() {
+        let server = CountingServer::spawn().await;
+        let resolver = GuardedResolver::new(GuardMode::Enforce).with_predicate(loopback_is_public);
+        let client =
+            HttpClient::new_with_resolver(None, &ProxyConfig::default(), resolver).unwrap();
+
+        for uri in [
+            format!("http://{}/", server.addr()),
+            format!("http://localhost:{}/", server.port()),
+        ] {
+            let response = client.send(get(&uri)).await.unwrap();
+            assert_eq!(response.status(), hyper::StatusCode::OK, "{uri}");
+        }
+        assert_eq!(server.accepted(), 2);
+    }
+
+    #[tokio::test]
+    async fn guarded_client_reaches_private_destination_through_public_proxy() {
+        // The proxy dials the destination from its own network, so a proxied
+        // destination is not checked here, even an internal literal.
+        let proxy = CountingServer::spawn().await;
+        let port = proxy.port();
+
+        for proxy_uri in [
+            format!("http://127.0.0.1:{port}"),
+            format!("http://proxy.test:{port}"),
+        ] {
+            let resolver = GuardedResolver::new(GuardMode::Enforce)
+                .with_predicate(loopback_is_public)
+                .with_resolve(answers(vec![vec![LOOPBACK_V4]]));
+            let client =
+                HttpClient::new_with_resolver(None, &proxy_config(&proxy_uri, &[]), resolver)
+                    .unwrap();
+
+            let response = client.send(get("http://10.1.2.3/")).await.unwrap();
+            assert_eq!(response.status(), hyper::StatusCode::OK, "{proxy_uri}");
+        }
+
+        assert_eq!(proxy.accepted(), 2);
+        assert_eq!(
+            proxy.request_lines(),
+            [
+                "GET http://10.1.2.3/ HTTP/1.1",
+                "GET http://10.1.2.3/ HTTP/1.1"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn guarded_client_tunnels_through_public_connect_proxy() {
+        let (accepted, proxy) = spawn_connect_proxy().await;
+        let server = spawn_tls_server().await;
+        let tls = MaybeTlsSettings::tls_client(Some(&TlsConfig {
+            ca_file: Some(crate::tls::TEST_PEM_CA_PATH.into()),
+            ..Default::default()
+        }))
+        .unwrap();
+        let resolver = GuardedResolver::new(GuardMode::Enforce).with_predicate(loopback_is_public);
+        let client = HttpClient::new_with_resolver(
+            tls,
+            &proxy_config(&format!("http://{proxy}"), &[]),
+            resolver,
+        )
+        .unwrap();
+
+        let response = client
+            .send(get(&format!("https://localhost:{}/", server.port())))
+            .await
+            .unwrap_or_else(|err| panic!("{}", error_chain(&err)));
+
+        assert_eq!(response.status(), hyper::StatusCode::OK);
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn guarded_client_rechecks_the_address_after_a_dns_change() {
+        // The fake predicate blocks IPv6 only, so the second answer is restricted. It is
+        // the same listener seen through an IPv4-mapped address: where the platform
+        // routes it, a missing check would show up as a second connection.
+        let server = CountingServer::spawn().await;
+        let mapped = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+        let resolver = GuardedResolver::new(GuardMode::Enforce)
+            .with_predicate(|addr| addr.is_ipv6())
+            .with_resolve(answers(vec![vec![LOOPBACK_V4], vec![mapped]]));
+        let client =
+            HttpClient::new_with_resolver(None, &ProxyConfig::default(), resolver).unwrap();
+        let uri = format!("http://rebind.test:{}/", server.port());
+
+        let response = client.send(get(&uri)).await.unwrap();
+        assert_eq!(response.status(), hyper::StatusCode::OK);
+
+        let err = client
+            .send(get(&uri))
+            .await
+            .expect_err("the second answer is restricted");
+        match &err {
+            HttpError::BlockedAddress { host } => assert_eq!(host, "rebind.test"),
+            _ => panic!("expected BlockedAddress, got: {}", error_chain(&err)),
+        }
+        assert_eq!(server.accepted(), 1);
+    }
+
+    #[tokio::test]
+    async fn shadow_client_connects_and_reports_would_be_blocks() {
+        crate::test_util::trace_init();
+        vector_lib::metrics::init_test();
+        let server = CountingServer::spawn().await;
+        let proxy = CountingServer::spawn().await;
+        let client = HttpClient::new_with_resolver(
+            None,
+            &ProxyConfig::default(),
+            GuardedResolver::new(GuardMode::Shadow),
+        )
+        .unwrap();
+        let proxied = HttpClient::new_with_resolver(
+            None,
+            &proxy_config(&format!("http://{}", proxy.addr()), &[]),
+            GuardedResolver::new(GuardMode::Shadow),
+        )
+        .unwrap();
+
+        for uri in [
+            format!("http://{}/", server.addr()),
+            format!("http://localhost:{}/", server.port()),
+        ] {
+            let response = client.send(get(&uri)).await.unwrap();
+            assert_eq!(response.status(), hyper::StatusCode::OK, "{uri}");
+        }
+        let response = proxied.send(get("http://example.com/")).await.unwrap();
+        assert_eq!(response.status(), hyper::StatusCode::OK);
+
+        assert_eq!(server.accepted(), 2);
+        assert_eq!(proxy.accepted(), 1);
+        assert_eq!(would_block_total(), 3.0);
+        assert_eq!(blocked_total(), 0.0);
+    }
+
+    #[tokio::test]
+    async fn enforce_client_counts_each_blocked_request_once() {
+        vector_lib::metrics::init_test();
+        let server = CountingServer::spawn().await;
+        let proxy = CountingServer::spawn().await;
+        let client = HttpClient::new_guarded(None, &ProxyConfig::default()).unwrap();
+        let proxied = HttpClient::new_guarded(
+            None,
+            &proxy_config(&format!("http://{}", proxy.addr()), &[]),
+        )
+        .unwrap();
+
+        // The literal is caught by the check in `send`, the name by the resolver, and the
+        // proxy by the connector.
+        for uri in [
+            format!("http://{}/", server.addr()),
+            format!("http://localhost:{}/", server.port()),
+        ] {
+            client.send(get(&uri)).await.expect_err("blocked");
+        }
+        proxied
+            .send(get("http://example.com/"))
+            .await
+            .expect_err("blocked");
+
+        assert_eq!(blocked_total(), 3.0);
+        assert_eq!(would_block_total(), 0.0);
+        assert_eq!(server.accepted(), 0);
+        assert_eq!(proxy.accepted(), 0);
+    }
+
+    #[tokio::test]
+    async fn unguarded_client_reaches_internal_proxy() {
+        let proxy = CountingServer::spawn().await;
+        let client = HttpClient::new(
+            None,
+            &proxy_config(&format!("http://{}", proxy.addr()), &[]),
+        )
+        .unwrap();
+
+        let response = client.send(get("http://10.1.2.3/")).await.unwrap();
+
+        assert_eq!(response.status(), hyper::StatusCode::OK);
+        assert_eq!(proxy.accepted(), 1);
     }
 
     #[test]
