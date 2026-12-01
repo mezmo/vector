@@ -165,6 +165,17 @@ spec:
         namespace: default
         key: pulsar-http-service-url
 
+  # 'true' only logs connections the SSRF guard would block (VM-2139).
+  # Set the configmap key to 'false' to enforce blocking.
+  - name: ssrf_guard_allow_internal_destinations
+    optional: true
+    default: 'true'
+    valueFrom:
+      configMapKeyRef:
+        name: vector
+        namespace: pipeline
+        key: ssrf-guard-allow-internal-destinations
+
   strTemplates:
   - | # yaml
     apiVersion: v1
@@ -344,6 +355,9 @@ spec:
 
                 - name: DB_CONNECTION_POOL_SIZE
                   value: "{{{db_connection_pool_size}}}"
+
+                - name: MEZMO_SSRF_GUARD_ALLOW_INTERNAL_DESTINATIONS
+                  value: "{{{ssrf_guard_allow_internal_destinations}}}"
 
                 {{#allocation-tracing-enabled}}
                 - name: ALLOCATION_TRACING
