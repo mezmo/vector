@@ -11,6 +11,7 @@ use crate::{
         mezmo_opentelemetry::{Auth, OpentelemetrySinkAuth},
         util::{BatchConfig, Compression, SinkBatchSettings, http::RequestConfig},
     },
+    ssrf,
 };
 
 use async_trait::async_trait;
@@ -216,35 +217,33 @@ pub struct OpentelemetrySinkConfig {
         skip_serializing_if = "crate::serde::is_default"
     )]
     acknowledgements: AcknowledgementsConfig,
+
+    /// Whether the sink may connect to loopback, private, link-local and reserved addresses.
+    ///
+    /// Set only by the platform for its own internal sinks. It is never exposed in
+    /// tenant-facing configuration.
+    #[configurable(metadata(docs::hidden))]
+    #[serde(default)]
+    pub allow_internal_destinations: bool,
 }
 
 impl OpentelemetrySinkConfig {
-    pub(super) fn build_client(&self, cx: SinkContext) -> crate::Result<HttpClient> {
+    fn build_client(&self, cx: &SinkContext) -> crate::Result<HttpClient> {
         let tls = TlsSettings::from_options(self.tls.as_ref())?;
-        let client = HttpClient::new(tls, cx.proxy())?;
+        let client = if self.allow_internal_destinations {
+            HttpClient::new(tls, cx.proxy())?
+        } else {
+            HttpClient::new_with_guard(tls, cx.proxy(), ssrf::user_sink_guard_mode_from_env())?
+        };
         Ok(client)
     }
-}
 
-impl GenerateConfig for OpentelemetrySinkConfig {
-    fn generate_config() -> toml::Value {
-        toml::from_str(
-            r#"endpoint = "http://localhost:3100"
-            compression = "none""#,
-        )
-        .unwrap()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct OpentelemetryMetricConfig {
-    pub buckets: Vec<f64>,
-}
-
-#[async_trait]
-#[typetag::serde(name = "mezmo_opentelemetry")]
-impl SinkConfig for OpentelemetrySinkConfig {
-    async fn build(&self, ctx: SinkContext) -> crate::Result<(VectorSink, Healthcheck)> {
+    /// Builds the sink on `client`.
+    pub(super) async fn build_with_client(
+        &self,
+        client: HttpClient,
+        ctx: SinkContext,
+    ) -> crate::Result<(VectorSink, Healthcheck)> {
         let endpoint = OpentelemetryEndpoint::try_from(self)?;
 
         let auth = match &self.auth {
@@ -269,8 +268,6 @@ impl SinkConfig for OpentelemetrySinkConfig {
             .into_batcher_settings()?;
 
         let request_settings = self.request.tower.into_settings();
-
-        let client = self.build_client(ctx.clone())?;
 
         let healthcheck = healthcheck();
 
@@ -305,6 +302,30 @@ impl SinkConfig for OpentelemetrySinkConfig {
             VectorSink::from_event_streamsink(sink),
             Box::pin(healthcheck),
         ))
+    }
+}
+
+impl GenerateConfig for OpentelemetrySinkConfig {
+    fn generate_config() -> toml::Value {
+        toml::from_str(
+            r#"endpoint = "http://localhost:3100"
+            compression = "none""#,
+        )
+        .unwrap()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct OpentelemetryMetricConfig {
+    pub buckets: Vec<f64>,
+}
+
+#[async_trait]
+#[typetag::serde(name = "mezmo_opentelemetry")]
+impl SinkConfig for OpentelemetrySinkConfig {
+    async fn build(&self, ctx: SinkContext) -> crate::Result<(VectorSink, Healthcheck)> {
+        let client = self.build_client(&ctx)?;
+        self.build_with_client(client, ctx).await
     }
 
     fn input(&self) -> Input {

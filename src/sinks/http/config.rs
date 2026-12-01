@@ -34,6 +34,7 @@ use crate::{
             http::{HttpService, OrderedHeaderName, RequestConfig, http_response_retry_logic},
         },
     },
+    ssrf,
 };
 
 const CONTENT_TYPE_TEXT: &str = "text/plain";
@@ -108,6 +109,14 @@ pub struct HttpSinkConfig {
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub acknowledgements: AcknowledgementsConfig,
+
+    /// Whether the sink may connect to loopback, private, link-local and reserved addresses.
+    ///
+    /// Set only by the platform for its own internal sinks. It is never exposed in
+    /// tenant-facing configuration.
+    #[configurable(metadata(docs::hidden))]
+    #[serde(default)]
+    pub allow_internal_destinations: bool,
 }
 
 /// HTTP method.
@@ -164,94 +173,25 @@ impl From<HttpMethod> for Method {
 impl HttpSinkConfig {
     fn build_http_client(&self, cx: &SinkContext) -> crate::Result<HttpClient> {
         let tls = TlsSettings::from_options(self.tls.as_ref())?;
-        Ok(HttpClient::new(tls, cx.proxy())?)
+        let client = if self.allow_internal_destinations {
+            HttpClient::new(tls, cx.proxy())?
+        } else {
+            HttpClient::new_with_guard(tls, cx.proxy(), ssrf::user_sink_guard_mode_from_env())?
+        };
+        Ok(client)
     }
 
     pub(super) fn build_encoder(&self) -> crate::Result<Encoder<Framer>> {
         let (framer, serializer) = self.encoding.build(SinkType::MessageBased)?;
         Ok(Encoder::<Framer>::new(framer, serializer))
     }
-}
 
-impl GenerateConfig for HttpSinkConfig {
-    fn generate_config() -> toml::Value {
-        toml::from_str(
-            r#"uri = "https://10.22.212.22:9000/endpoint"
-            encoding.codec = "json""#,
-        )
-        .unwrap()
-    }
-}
-
-async fn healthcheck(
-    uri: UriSerde,
-    auth: Option<Auth>,
-    client: HttpClient,
-    cx: SinkContext,
-) -> crate::Result<()> {
-    let auth = auth.choose_one(&uri.auth)?;
-    let uri = uri.with_default_parts();
-    let mut request = Request::head(&uri.uri).body(Body::empty()).unwrap();
-
-    if let Some(auth) = auth {
-        auth.apply(&mut request);
-    }
-
-    let response = client.send(request).await?;
-    let status = response.status();
-
-    if status.is_client_error() || status.is_server_error() {
-        let msg = Value::from(format!(
-            "Error returned from destination with status code: {status}",
-        ));
-        user_log_error!(cx.mezmo_ctx, msg);
-    }
-
-    match status {
-        StatusCode::OK => Ok(()),
-        status => Err(HealthcheckError::UnexpectedStatus { status }.into()),
-    }
-}
-
-pub(super) fn validate_headers(
-    headers: &BTreeMap<String, String>,
-    configures_auth: bool,
-) -> crate::Result<BTreeMap<OrderedHeaderName, HeaderValue>> {
-    let headers = crate::sinks::util::http::validate_headers(headers)?;
-
-    for name in headers.keys() {
-        if configures_auth && name.inner() == AUTHORIZATION {
-            return Err("Authorization header can not be used with defined auth options".into());
-        }
-    }
-
-    Ok(headers)
-}
-
-pub(super) fn validate_payload_wrapper(
-    payload_prefix: &str,
-    payload_suffix: &str,
-    encoder: &Encoder<Framer>,
-) -> crate::Result<(String, String)> {
-    let payload = [payload_prefix, "{}", payload_suffix].join("");
-    match (
-        encoder.serializer(),
-        encoder.framer(),
-        serde_json::from_str::<serde_json::Value>(&payload),
-    ) {
-        (
-            Serializer::Json(_),
-            Framer::CharacterDelimited(CharacterDelimitedEncoder { delimiter: b',' }),
-            Err(_),
-        ) => Err("Payload prefix and suffix wrapper must produce a valid JSON object.".into()),
-        _ => Ok((payload_prefix.to_owned(), payload_suffix.to_owned())),
-    }
-}
-
-#[async_trait]
-#[typetag::serde(name = "http")]
-impl SinkConfig for HttpSinkConfig {
-    async fn build(&self, cx: SinkContext) -> crate::Result<(VectorSink, Healthcheck)> {
+    /// Builds the sink on `client`, which also runs the health check.
+    pub(super) async fn build_with_client(
+        &self,
+        client: HttpClient,
+        cx: SinkContext,
+    ) -> crate::Result<(VectorSink, Healthcheck)> {
         let batch_settings = self.batch.validate()?.into_batcher_settings()?;
 
         let encoder = self.build_encoder()?;
@@ -270,7 +210,6 @@ impl SinkConfig for HttpSinkConfig {
             validate_payload_wrapper(&self.payload_prefix, &self.payload_suffix, &encoder)?;
 
         let cx_clone = cx.clone();
-        let client = self.build_http_client(&cx)?;
 
         let healthcheck = match cx.healthcheck.uri {
             Some(healthcheck_uri) => healthcheck(
@@ -373,6 +312,90 @@ impl SinkConfig for HttpSinkConfig {
 
         Ok((VectorSink::from_event_streamsink(sink), healthcheck))
     }
+}
+
+impl GenerateConfig for HttpSinkConfig {
+    fn generate_config() -> toml::Value {
+        toml::from_str(
+            r#"uri = "https://10.22.212.22:9000/endpoint"
+            encoding.codec = "json""#,
+        )
+        .unwrap()
+    }
+}
+
+async fn healthcheck(
+    uri: UriSerde,
+    auth: Option<Auth>,
+    client: HttpClient,
+    cx: SinkContext,
+) -> crate::Result<()> {
+    let auth = auth.choose_one(&uri.auth)?;
+    let uri = uri.with_default_parts();
+    let mut request = Request::head(&uri.uri).body(Body::empty()).unwrap();
+
+    if let Some(auth) = auth {
+        auth.apply(&mut request);
+    }
+
+    let response = client.send(request).await?;
+    let status = response.status();
+
+    if status.is_client_error() || status.is_server_error() {
+        let msg = Value::from(format!(
+            "Error returned from destination with status code: {status}",
+        ));
+        user_log_error!(cx.mezmo_ctx, msg);
+    }
+
+    match status {
+        StatusCode::OK => Ok(()),
+        status => Err(HealthcheckError::UnexpectedStatus { status }.into()),
+    }
+}
+
+pub(super) fn validate_headers(
+    headers: &BTreeMap<String, String>,
+    configures_auth: bool,
+) -> crate::Result<BTreeMap<OrderedHeaderName, HeaderValue>> {
+    let headers = crate::sinks::util::http::validate_headers(headers)?;
+
+    for name in headers.keys() {
+        if configures_auth && name.inner() == AUTHORIZATION {
+            return Err("Authorization header can not be used with defined auth options".into());
+        }
+    }
+
+    Ok(headers)
+}
+
+pub(super) fn validate_payload_wrapper(
+    payload_prefix: &str,
+    payload_suffix: &str,
+    encoder: &Encoder<Framer>,
+) -> crate::Result<(String, String)> {
+    let payload = [payload_prefix, "{}", payload_suffix].join("");
+    match (
+        encoder.serializer(),
+        encoder.framer(),
+        serde_json::from_str::<serde_json::Value>(&payload),
+    ) {
+        (
+            Serializer::Json(_),
+            Framer::CharacterDelimited(CharacterDelimitedEncoder { delimiter: b',' }),
+            Err(_),
+        ) => Err("Payload prefix and suffix wrapper must produce a valid JSON object.".into()),
+        _ => Ok((payload_prefix.to_owned(), payload_suffix.to_owned())),
+    }
+}
+
+#[async_trait]
+#[typetag::serde(name = "http")]
+impl SinkConfig for HttpSinkConfig {
+    async fn build(&self, cx: SinkContext) -> crate::Result<(VectorSink, Healthcheck)> {
+        let client = self.build_http_client(&cx)?;
+        self.build_with_client(client, cx).await
+    }
 
     fn input(&self) -> Input {
         Input::new(self.encoding.config().1.input_type())
@@ -434,6 +457,7 @@ mod tests {
                 request: RequestConfig::default(),
                 tls: None,
                 acknowledgements: AcknowledgementsConfig::default(),
+                allow_internal_destinations: true,
                 payload_prefix: String::new(),
                 payload_suffix: String::new(),
             };

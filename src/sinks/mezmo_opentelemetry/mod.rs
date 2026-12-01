@@ -11,6 +11,8 @@ pub(crate) mod traces;
 #[cfg(feature = "mezmo_opentelemetry-sink-integration-tests")]
 #[cfg(test)]
 pub(crate) mod integration_tests;
+#[cfg(test)]
+mod ssrf_tests;
 
 use vector_lib::configurable::configurable_component;
 use vector_lib::sensitive_string::SensitiveString;

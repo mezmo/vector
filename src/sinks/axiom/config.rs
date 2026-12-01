@@ -124,6 +124,11 @@ pub struct AxiomConfig {
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub acknowledgements: AcknowledgementsConfig,
+
+    // Not deserialized: an Axiom destination is user-configured, so a config can never
+    // opt out of the guard. Only the integration test sets it, for its docker host.
+    #[serde(skip)]
+    pub allow_internal_destinations: bool,
 }
 
 impl GenerateConfig for AxiomConfig {
@@ -169,6 +174,7 @@ impl SinkConfig for AxiomConfig {
             tls: self.tls.clone(),
             request,
             acknowledgements: self.acknowledgements,
+            allow_internal_destinations: self.allow_internal_destinations,
             batch: self.batch,
             headers: None,
             encoding: EncodingConfigWithFraming::new(
@@ -231,9 +237,35 @@ impl AxiomConfig {
 
 #[cfg(test)]
 mod test {
+    use vector_lib::event::{BatchStatus, LogEvent};
+
+    use crate::{
+        config::{SinkConfig, SinkContext},
+        test_util::ssrf::{CountingServer, send_event},
+    };
+
     #[test]
     fn generate_config() {
         crate::test_util::test_generate_config::<super::AxiomConfig>();
+    }
+
+    #[tokio::test]
+    async fn blocks_loopback_destination() {
+        let server = CountingServer::spawn().await;
+        let config = super::AxiomConfig {
+            dataset: "test".to_string(),
+            endpoint: super::UrlOrRegion {
+                region: None,
+                url: Some(format!("http://127.0.0.1:{}", server.port())),
+            },
+            ..Default::default()
+        };
+        let (sink, _) = config.build(SinkContext::default()).await.unwrap();
+
+        let status = send_event(LogEvent::from("hello"), sink).await;
+
+        assert_eq!(status, BatchStatus::Rejected);
+        assert_eq!(server.accepted(), 0);
     }
 
     #[test]

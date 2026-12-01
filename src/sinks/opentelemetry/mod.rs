@@ -57,6 +57,7 @@ impl Default for Protocol {
             request: Default::default(),
             tls: Default::default(),
             acknowledgements: Default::default(),
+            allow_internal_destinations: false,
         })
     }
 }
@@ -97,8 +98,36 @@ impl SinkConfig for OpenTelemetryConfig {
 
 #[cfg(test)]
 mod test {
+    use vector_lib::event::{BatchStatus, LogEvent};
+
+    use crate::{
+        config::{SinkConfig, SinkContext},
+        test_util::ssrf::{CountingServer, send_event},
+    };
+
     #[test]
     fn generate_config() {
         crate::test_util::test_generate_config::<super::OpenTelemetryConfig>();
+    }
+
+    #[tokio::test]
+    async fn http_protocol_blocks_loopback_destination() {
+        let server = CountingServer::spawn().await;
+        let config: super::OpenTelemetryConfig = toml::from_str(&format!(
+            r#"
+            [protocol]
+            type = "http"
+            uri = "http://127.0.0.1:{}/v1/logs"
+            encoding.codec = "json"
+            "#,
+            server.port()
+        ))
+        .unwrap();
+        let (sink, _) = config.build(SinkContext::default()).await.unwrap();
+
+        let status = send_event(LogEvent::from("hello"), sink).await;
+
+        assert_eq!(status, BatchStatus::Rejected);
+        assert_eq!(server.accepted(), 0);
     }
 }

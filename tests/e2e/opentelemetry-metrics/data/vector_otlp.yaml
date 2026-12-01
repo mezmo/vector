@@ -21,6 +21,7 @@ sinks:
     type: opentelemetry
     protocol:
       type: http
+      allow_internal_destinations: true
       uri: http://otel-collector-sink:5318/v1/metrics
       encoding:
         codec: otlp

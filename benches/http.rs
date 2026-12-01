@@ -64,6 +64,7 @@ fn benchmark_http(c: &mut Criterion) {
                                 request: Default::default(),
                                 tls: Default::default(),
                                 acknowledgements: Default::default(),
+                                allow_internal_destinations: true,
                             },
                         );
 

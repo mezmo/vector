@@ -68,6 +68,7 @@ fn default_cfg(encoding: EncodingConfigWithFraming) -> HttpSinkConfig {
         request: Default::default(),
         tls: Default::default(),
         acknowledgements: Default::default(),
+        allow_internal_destinations: Default::default(),
     }
 }
 
@@ -511,6 +512,7 @@ async fn json_compression(compression: &str) {
 
         let config = r#"
         uri = "http://$IN_ADDR/frames"
+        allow_internal_destinations = true
         compression = "$COMPRESSION"
         encoding.codec = "json"
         method = "post"
@@ -570,6 +572,7 @@ async fn json_compression_with_payload_wrapper(compression: &str) {
 
         let config = r#"
         uri = "http://$IN_ADDR/frames"
+        allow_internal_destinations = true
         compression = "$COMPRESSION"
         encoding.codec = "json"
         payload_prefix = '{"data":'
@@ -641,6 +644,7 @@ async fn templateable_uri_path() {
     let config = format!(
         r#"
         uri = "http://{in_addr}/id/{{{{id}}}}"
+        allow_internal_destinations = true
         encoding.codec = "json"
         "#
     );
@@ -711,6 +715,7 @@ async fn templateable_uri_auth() {
     let config = format!(
         r#"
         uri = "http://{{{{user}}}}:{{{{pass}}}}@{in_addr}/"
+        allow_internal_destinations = true
         encoding.codec = "json"
         "#
     );
@@ -779,6 +784,7 @@ async fn missing_field_in_uri_template() {
     let config = format!(
         r#"
         uri = "http://{in_addr}/{{{{missing_field}}}}"
+        allow_internal_destinations = true
         encoding.codec = "json"
         "#
     );
@@ -824,6 +830,7 @@ async fn http_uri_auth_conflict() {
     let config = format!(
         r#"
         uri = "http://user:pass@{in_addr}/"
+        allow_internal_destinations = true
         encoding.codec = "json"
         auth.strategy = "basic"
         auth.user = "user"
@@ -920,6 +927,7 @@ async fn build_sink(extra_config: &str) -> (std::net::SocketAddr, crate::sinks::
     let config = format!(
         r#"
                 uri = "http://{in_addr}/frames"
+                allow_internal_destinations = true
                 compression = "gzip"
                 framing.method = "newline_delimited"
                 encoding.codec = "json"
@@ -932,4 +940,420 @@ async fn build_sink(extra_config: &str) -> (std::net::SocketAddr, crate::sinks::
 
     let (sink, _) = config.build(cx).await.unwrap();
     (in_addr, sink)
+}
+
+/// The SSRF guard as the sink applies it. Tests run without the deployment switch, so a
+/// sink that does not opt out is guarded in `Enforce` mode.
+mod ssrf {
+    use std::{str::FromStr, sync::atomic::Ordering};
+
+    use futures::{Stream, StreamExt, channel::mpsc};
+    use mezmo::MezmoContext;
+    use tokio::time::timeout;
+    use vector_lib::event::{BatchNotifier, BatchStatus, Event, EventArray, LogEvent};
+
+    use crate::{
+        config::{ProxyConfig, SinkConfig, SinkContext},
+        http::HttpClient,
+        mezmo::user_trace::UserLogSubscription,
+        sinks::{http::config::HttpSinkConfig, util::UriSerde},
+        ssrf::{GuardMode, GuardedResolver},
+        test_util::ssrf::{
+            CountingServer, RUN_TIMEOUT, blocked_total, loopback_is_public, send_event,
+            spawn_connect_proxy, spawn_tls_server, would_block_total,
+        },
+        tls::{MaybeTlsSettings, TEST_PEM_CA_PATH, TlsConfig},
+    };
+
+    const BLOCKED: &str = "Blocked request to restricted address";
+
+    fn config(uri: &str) -> HttpSinkConfig {
+        config_with("", uri)
+    }
+
+    fn config_with(extra: &str, uri: &str) -> HttpSinkConfig {
+        toml::from_str(&format!(
+            r#"
+            uri = "{uri}"
+            encoding.codec = "json"
+            {extra}
+            "#
+        ))
+        .unwrap()
+    }
+
+    /// A sink context whose user logs are tagged with `component`.
+    fn context(component: &str) -> SinkContext {
+        let id = format!("v1:http:sink:{component}:pipeline_1:account_1");
+        SinkContext {
+            mezmo_ctx: Some(MezmoContext::try_from(id).unwrap()),
+            ..SinkContext::default()
+        }
+    }
+
+    fn proxy_config(proxy: &str) -> ProxyConfig {
+        ProxyConfig {
+            http: Some(proxy.to_owned()),
+            https: Some(proxy.to_owned()),
+            ..ProxyConfig::default()
+        }
+    }
+
+    /// A guarded client that treats loopback as public, so a loopback server stands in
+    /// for a public endpoint. CI cannot dial a real public address.
+    fn public_loopback_client(proxy: &ProxyConfig, tls: impl Into<MaybeTlsSettings>) -> HttpClient {
+        let resolver = GuardedResolver::new(GuardMode::Enforce).with_predicate(loopback_is_public);
+        HttpClient::new_with_resolver(tls, proxy, resolver).unwrap()
+    }
+
+    /// Asserts that one event sent through a sink built from `config` is rejected as
+    /// blocked, and that the user log names `host`.
+    async fn assert_blocked(config: HttpSinkConfig, cx: SinkContext, host: &str) {
+        assert_event_blocked(config, cx, LogEvent::from("hello"), host).await;
+    }
+
+    async fn assert_event_blocked(
+        config: HttpSinkConfig,
+        cx: SinkContext,
+        event: LogEvent,
+        host: &str,
+    ) {
+        let component = cx.mezmo_ctx.as_ref().unwrap().component_id().to_owned();
+        let logs = UserLogSubscription::subscribe().into_stream();
+        let (sink, _) = config.build(cx).await.unwrap();
+
+        assert_eq!(
+            send_event(event, sink).await,
+            BatchStatus::Rejected,
+            "{host}"
+        );
+        expect_user_log(&component, &format!("{BLOCKED}: {host}"), logs).await;
+    }
+
+    /// Waits for a user log from `component` whose message contains `expected`.
+    async fn expect_user_log(
+        component: &str,
+        expected: &str,
+        mut logs: impl Stream<Item = LogEvent> + Unpin,
+    ) {
+        let found = timeout(RUN_TIMEOUT, async {
+            while let Some(log) = logs.next().await {
+                let from_component = log
+                    .get("meta.mezmo.component_id")
+                    .and_then(|id| id.as_str())
+                    .is_some_and(|id| id == component);
+                let matches = log
+                    .get_message()
+                    .and_then(|message| message.as_str())
+                    .is_some_and(|message| message.contains(expected));
+                if from_component && matches {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        assert!(
+            matches!(found, Ok(true)),
+            "no user log from {component} containing {expected:?}"
+        );
+    }
+
+    #[test]
+    fn allow_internal_destinations_defaults_to_false() {
+        let config = config("http://example.com/");
+        assert!(!config.allow_internal_destinations);
+    }
+
+    #[tokio::test]
+    async fn blocks_loopback_ip_literal() {
+        let server = CountingServer::spawn().await;
+        let uri = format!("http://127.0.0.1:{}/", server.port());
+
+        assert_blocked(config(&uri), context("loopback-literal"), "127.0.0.1").await;
+        assert_eq!(server.accepted(), 0);
+    }
+
+    #[tokio::test]
+    async fn blocks_name_resolving_to_loopback() {
+        let server = CountingServer::spawn().await;
+        let uri = format!("http://localhost:{}/", server.port());
+
+        assert_blocked(config(&uri), context("loopback-name"), "localhost").await;
+        assert_eq!(server.accepted(), 0);
+    }
+
+    #[tokio::test]
+    async fn blocks_ipv6_loopback() {
+        // Some CI hosts have no IPv6 loopback; there is nothing to test there.
+        let Ok(server) = CountingServer::bind("[::1]:0").await else {
+            return;
+        };
+        let uri = format!("http://[::1]:{}/", server.port());
+
+        assert_blocked(config(&uri), context("loopback-v6"), "[::1]").await;
+        assert_eq!(server.accepted(), 0);
+    }
+
+    #[tokio::test]
+    async fn blocks_alternate_ipv4_loopback_spellings() {
+        // Neither parses as an IP literal, so both reach the resolver, which reads them
+        // as 127.0.0.1.
+        let server = CountingServer::spawn().await;
+
+        for host in ["2130706433", "127.1"] {
+            let uri = format!("http://{host}:{}/", server.port());
+            let cx = context(&format!("alternate-{host}"));
+            assert_blocked(config(&uri), cx, host).await;
+        }
+        assert_eq!(server.accepted(), 0);
+    }
+
+    #[tokio::test]
+    async fn blocks_mapped_and_unspecified_addresses() {
+        let server = CountingServer::spawn().await;
+
+        for (index, host) in ["[::ffff:127.0.0.1]", "[::ffff:169.254.169.254]", "0.0.0.0"]
+            .into_iter()
+            .enumerate()
+        {
+            let uri = format!("http://{host}:{}/", server.port());
+            assert_blocked(config(&uri), context(&format!("special-{index}")), host).await;
+        }
+        assert_eq!(server.accepted(), 0);
+    }
+
+    #[tokio::test]
+    async fn blocks_templated_uri_rendering_to_restricted_host() {
+        let server = CountingServer::spawn().await;
+        let uri = format!("http://{{{{ dest }}}}:{}/", server.port());
+        let mut event = LogEvent::from("hello");
+        event.insert("dest", "127.0.0.1");
+
+        assert_event_blocked(config(&uri), context("templated"), event, "127.0.0.1").await;
+        assert_eq!(server.accepted(), 0);
+    }
+
+    /// Asserts that the health check of a sink with `uri` as both its destination and its
+    /// health check URI fails as blocked, naming `host`.
+    async fn assert_health_check_blocked(uri: &str, mut cx: SinkContext, host: &str) {
+        cx.healthcheck.uri = Some(UriSerde::from_str(uri).unwrap());
+
+        let (_sink, healthcheck) = config(uri).build(cx).await.unwrap();
+        let error = timeout(RUN_TIMEOUT, healthcheck)
+            .await
+            .unwrap()
+            .expect_err("the health check must be blocked");
+
+        assert_eq!(error.to_string(), format!("{BLOCKED}: {host}"));
+    }
+
+    #[tokio::test]
+    async fn health_check_blocks_restricted_uri() {
+        let server = CountingServer::spawn().await;
+        let uri = format!("http://127.0.0.1:{}/", server.port());
+
+        assert_health_check_blocked(&uri, SinkContext::default(), "127.0.0.1").await;
+        assert_eq!(server.accepted(), 0);
+    }
+
+    #[tokio::test]
+    async fn health_check_blocks_name_resolving_to_loopback() {
+        let server = CountingServer::spawn().await;
+        let uri = format!("http://localhost:{}/", server.port());
+
+        assert_health_check_blocked(&uri, SinkContext::default(), "localhost").await;
+        assert_eq!(server.accepted(), 0);
+    }
+
+    #[tokio::test]
+    async fn health_check_blocks_loopback_proxy() {
+        let proxy = CountingServer::spawn().await;
+        let cx = SinkContext {
+            proxy: proxy_config(&format!("http://{}", proxy.addr())),
+            ..SinkContext::default()
+        };
+
+        assert_health_check_blocked("http://example.com/", cx, "127.0.0.1").await;
+        assert_eq!(proxy.accepted(), 0);
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_blocked_batch() {
+        // A name, so the block comes from the resolver rather than the literal pre-check.
+        let server = CountingServer::spawn().await;
+        let uri = format!("http://localhost:{}/", server.port());
+        let config = config_with(
+            r#"
+            request.retry_attempts = 10
+            request.retry_initial_backoff_secs = 60
+            request.retry_max_duration_secs = 60
+            "#,
+            &uri,
+        );
+
+        assert_blocked(config, context("no-retry"), "localhost").await;
+        assert_eq!(server.accepted(), 0);
+    }
+
+    #[tokio::test]
+    async fn keeps_processing_after_blocked_batches() {
+        let server = CountingServer::spawn().await;
+        let config = config_with("batch.max_events = 1", "http://{{ dest }}/");
+        let client = public_loopback_client(&ProxyConfig::default(), None);
+        let (sink, _) = config
+            .build_with_client(client, SinkContext::default())
+            .await
+            .unwrap();
+
+        let (tx, rx) = mpsc::unbounded();
+        let run = tokio::spawn(sink.run(rx.map(EventArray::from)));
+        let send = |dest: String| {
+            let (batch, receiver) = BatchNotifier::new_with_receiver();
+            let mut event = LogEvent::from("hello").with_batch_notifier(&batch);
+            event.insert("dest", dest);
+            tx.unbounded_send(Event::Log(event)).unwrap();
+            timeout(RUN_TIMEOUT, receiver)
+        };
+
+        for dest in ["10.1.2.3:80", "169.254.169.254:80", "[fd00::1]:80"] {
+            let status = send(dest.to_owned()).await.unwrap();
+            assert_eq!(status, BatchStatus::Rejected, "{dest}");
+        }
+        let status = send(server.addr().to_string()).await.unwrap();
+        assert_eq!(status, BatchStatus::Delivered);
+        assert_eq!(server.accepted(), 1);
+
+        drop(tx);
+        timeout(RUN_TIMEOUT, run).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn blocks_loopback_proxy() {
+        let proxy = CountingServer::spawn().await;
+
+        // Both a plain HTTP request and an HTTPS `CONNECT` tunnel dial the proxy.
+        for (index, uri) in ["http://example.com/", "https://example.com/"]
+            .into_iter()
+            .enumerate()
+        {
+            let cx = SinkContext {
+                proxy: proxy_config(&format!("http://{}", proxy.addr())),
+                ..context(&format!("proxy-literal-{index}"))
+            };
+            assert_blocked(config(uri), cx, "127.0.0.1").await;
+        }
+        assert_eq!(proxy.accepted(), 0);
+    }
+
+    #[tokio::test]
+    async fn blocks_proxy_name_resolving_to_loopback() {
+        let proxy = CountingServer::spawn().await;
+        let cx = SinkContext {
+            proxy: proxy_config(&format!("http://localhost:{}", proxy.port())),
+            ..context("proxy-name")
+        };
+
+        assert_blocked(config("http://example.com/"), cx, "localhost").await;
+        assert_eq!(proxy.accepted(), 0);
+    }
+
+    #[tokio::test]
+    async fn delivers_to_public_destination() {
+        let server = CountingServer::spawn().await;
+
+        for uri in [
+            format!("http://{}/", server.addr()),
+            format!("http://localhost:{}/", server.port()),
+        ] {
+            let client = public_loopback_client(&ProxyConfig::default(), None);
+            let (sink, _) = config(&uri)
+                .build_with_client(client, SinkContext::default())
+                .await
+                .unwrap();
+            let status = send_event(LogEvent::from("hello"), sink).await;
+            assert_eq!(status, BatchStatus::Delivered, "{uri}");
+        }
+        assert_eq!(server.accepted(), 2);
+    }
+
+    #[tokio::test]
+    async fn delivers_to_private_destination_through_public_proxy() {
+        // The proxy dials the destination from its own network, so a proxied destination
+        // is not checked, even an internal literal.
+        let proxy = CountingServer::spawn().await;
+        let client =
+            public_loopback_client(&proxy_config(&format!("http://{}", proxy.addr())), None);
+        let (sink, _) = config("http://10.1.2.3/frames")
+            .build_with_client(client, SinkContext::default())
+            .await
+            .unwrap();
+
+        let status = send_event(LogEvent::from("hello"), sink).await;
+
+        assert_eq!(status, BatchStatus::Delivered);
+        assert_eq!(
+            proxy.request_lines(),
+            ["POST http://10.1.2.3/frames HTTP/1.1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn delivers_through_public_connect_proxy() {
+        let (accepted, proxy) = spawn_connect_proxy().await;
+        let server = spawn_tls_server().await;
+        let tls = MaybeTlsSettings::tls_client(Some(&TlsConfig {
+            ca_file: Some(TEST_PEM_CA_PATH.into()),
+            ..Default::default()
+        }))
+        .unwrap();
+        let client = public_loopback_client(&proxy_config(&format!("http://{proxy}")), tls);
+        let uri = format!("https://localhost:{}/", server.port());
+        let (sink, _) = config(&uri)
+            .build_with_client(client, SinkContext::default())
+            .await
+            .unwrap();
+
+        let status = send_event(LogEvent::from("hello"), sink).await;
+
+        assert_eq!(status, BatchStatus::Delivered);
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn shadow_mode_delivers_and_reports_would_be_block() {
+        vector_lib::metrics::init_test();
+        let server = CountingServer::spawn().await;
+        let client = HttpClient::new_with_resolver(
+            None,
+            &ProxyConfig::default(),
+            GuardedResolver::new(GuardMode::Shadow),
+        )
+        .unwrap();
+        let uri = format!("http://127.0.0.1:{}/", server.port());
+        let (sink, _) = config(&uri)
+            .build_with_client(client, SinkContext::default())
+            .await
+            .unwrap();
+
+        let status = send_event(LogEvent::from("hello"), sink).await;
+
+        assert_eq!(status, BatchStatus::Delivered);
+        assert_eq!(server.accepted(), 1);
+        assert_eq!(would_block_total(), 1.0);
+        assert_eq!(blocked_total(), 0.0);
+    }
+
+    #[tokio::test]
+    async fn allow_internal_destinations_delivers_to_loopback() {
+        let server = CountingServer::spawn().await;
+        let uri = format!("http://127.0.0.1:{}/", server.port());
+        let config = config_with("allow_internal_destinations = true", &uri);
+        let (sink, _) = config.build(SinkContext::default()).await.unwrap();
+
+        let status = send_event(LogEvent::from("hello"), sink).await;
+
+        assert_eq!(status, BatchStatus::Delivered);
+        assert_eq!(server.accepted(), 1);
+    }
 }
