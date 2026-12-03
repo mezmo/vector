@@ -1,5 +1,18 @@
 ## Changelog
 
+## [10.1.6](https://github.com/mezmo/vector/compare/v10.1.5...v10.1.6) (2026-12-03)
+
+
+### Bug Fixes
+
+* **sinks**: block internal destinations in http sink connections [3bce75c](https://github.com/mezmo/vector/commit/3bce75ca3890db3b02bb2e662ee182b96b719422) - kwabena [VM-2139](https://logdna.atlassian.net/browse/VM-2139)
+* **sinks**: leave axiom sink unguarded [6a8e8a2](https://github.com/mezmo/vector/commit/6a8e8a2a96adb4fcc556ed1e3c94a03a124472eb) - kwabena [VM-2139](https://logdna.atlassian.net/browse/VM-2139)
+
+
+### Chores
+
+* **deployment**: add SSRF guard switch to vector MTP [f970b42](https://github.com/mezmo/vector/commit/f970b4285bd06d974625d149e257610f7ce657c3) - kwabena [VM-2139](https://logdna.atlassian.net/browse/VM-2139)
+
 ## [10.1.5](https://github.com/mezmo/vector/compare/v10.1.4...v10.1.5) (2026-11-17)
 
 
