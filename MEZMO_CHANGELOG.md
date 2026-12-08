@@ -1,5 +1,12 @@
 ## Changelog
 
+## [10.1.7](https://github.com/mezmo/vector/compare/v10.1.6...v10.1.7) (2026-12-08)
+
+
+### Bug Fixes
+
+* **sinks**: block internal destinations in vendor http sinks [8d864ed](https://github.com/mezmo/vector/commit/8d864ed3404a28ffab86346f6d0d83a11f85fe6a) - kwabena [VM-2392](https://logdna.atlassian.net/browse/VM-2392)
+
 ## [10.1.6](https://github.com/mezmo/vector/compare/v10.1.5...v10.1.6) (2026-12-03)
 
 
