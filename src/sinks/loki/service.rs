@@ -6,7 +6,8 @@ use snafu::Snafu;
 use tracing::Instrument;
 
 use crate::{
-    http::{Auth, HttpClient},
+    http::{Auth, HttpClient, HttpError},
+    mezmo::user_trace::{UserLoggingError, UserLoggingResponse},
     sinks::{prelude::*, util::UriSerde},
 };
 
@@ -26,7 +27,7 @@ impl RetryLogic for LokiRetryLogic {
                 _ if code.is_server_error() => true,
                 _ => false,
             },
-            LokiError::HttpError { .. } => true,
+            LokiError::HttpError { error } => !matches!(error, HttpError::BlockedAddress { .. }),
         }
     }
 }
@@ -36,13 +37,28 @@ pub enum LokiError {
     #[snafu(display("Server responded with an error: {}", code))]
     ServerError { code: StatusCode },
     #[snafu(display("Failed to make HTTP(S) request: {}", error))]
-    HttpError { error: crate::http::HttpError },
+    HttpError { error: HttpError },
+}
+
+impl UserLoggingError for LokiError {
+    /// Only a blocked destination is logged. The user can act on it, and other Loki errors
+    /// have never been logged.
+    fn log_msg(&self) -> Option<Value> {
+        match self {
+            LokiError::HttpError {
+                error: HttpError::BlockedAddress { .. },
+            } => Some(self.to_string().into()),
+            LokiError::HttpError { .. } | LokiError::ServerError { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Snafu)]
 pub struct LokiResponse {
     metadata: RequestMetadata,
 }
+
+impl UserLoggingResponse for LokiResponse {}
 
 impl DriverResponse for LokiResponse {
     fn event_status(&self) -> EventStatus {

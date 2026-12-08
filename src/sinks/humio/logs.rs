@@ -211,6 +211,8 @@ impl HumioLogsConfig {
             timestamp_key: Some(config_timestamp_key_target_path()),
             endpoint_target: EndpointTarget::Event,
             auto_extract_timestamp: None,
+            // The humio sink is not offered by pipeline-service, so it is not guarded.
+            allow_internal_destinations: true,
         }
     }
 }

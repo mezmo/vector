@@ -17,6 +17,7 @@ async fn test_sumo_sink_endpoint() {
         endpoint = "sumo-logic-endpoint"
         compression = "gzip"
         category = "integration-test-pipeline"
+        allow_internal_destinations = true
     "#};
 
     let endpoint = std::env::var("TEST_SUMO_LOGIC_ENDPOINT")

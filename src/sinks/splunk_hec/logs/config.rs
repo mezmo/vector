@@ -21,6 +21,7 @@ use crate::{
         },
         util::http::HttpRetryLogic,
     },
+    ssrf::{self, GuardMode},
 };
 
 /// Configuration for the `splunk_hec_logs` sink.
@@ -153,6 +154,14 @@ pub struct HecLogsSinkConfig {
     #[configurable(metadata(docs::advanced))]
     #[serde(default = "default_endpoint_target")]
     pub endpoint_target: EndpointTarget,
+
+    /// Whether the sink may connect to loopback, private, link-local and reserved addresses.
+    ///
+    /// Set only by the platform for its own internal sinks. It is never exposed in
+    /// tenant-facing configuration.
+    #[configurable(metadata(docs::hidden))]
+    #[serde(default, skip_serializing_if = "crate::serde::is_default")]
+    pub allow_internal_destinations: bool,
 }
 
 const fn default_endpoint_target() -> EndpointTarget {
@@ -179,6 +188,7 @@ impl GenerateConfig for HecLogsSinkConfig {
             timestamp_key: None,
             auto_extract_timestamp: None,
             endpoint_target: EndpointTarget::Event,
+            allow_internal_destinations: false,
         })
         .unwrap()
     }
@@ -192,7 +202,12 @@ impl SinkConfig for HecLogsSinkConfig {
             return Err("`auto_extract_timestamp` cannot be set for the `raw` endpoint.".into());
         }
 
-        let client = create_client(self.tls.as_ref(), cx.proxy())?;
+        let guard = if self.allow_internal_destinations {
+            GuardMode::Off
+        } else {
+            ssrf::user_sink_guard_mode_from_env()
+        };
+        let client = create_client(guard, cx.proxy(), self.tls.as_ref())?;
         let healthcheck = build_healthcheck(
             self.endpoint.clone(),
             self.default_token.inner().to_owned(),
@@ -258,10 +273,11 @@ impl HecLogsSinkConfig {
             ));
 
         let service = HecService::new(
-            http_service,
             ack_client,
             http_request_builder,
             self.acknowledgements.clone(),
+            http_service,
+            cx.mezmo_ctx.clone(),
         );
 
         let batch_settings = self.batch.into_batcher_settings()?;
@@ -342,6 +358,7 @@ mod tests {
                 timestamp_key: None,
                 auto_extract_timestamp: None,
                 endpoint_target: EndpointTarget::Raw,
+                allow_internal_destinations: true,
             };
 
             let endpoint = format!("{endpoint}/services/collector/raw");

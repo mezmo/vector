@@ -23,6 +23,7 @@ use crate::{
             BatchConfig, Compression, ServiceBuilderExt, TowerRequestConfig, http::HttpRetryLogic,
         },
     },
+    ssrf::GuardMode,
     template::Template,
     tls::TlsConfig,
 };
@@ -145,7 +146,8 @@ impl GenerateConfig for HecMetricsSinkConfig {
 #[typetag::serde(name = "splunk_hec_metrics")]
 impl SinkConfig for HecMetricsSinkConfig {
     async fn build(&self, cx: SinkContext) -> crate::Result<(VectorSink, Healthcheck)> {
-        let client = create_client(self.tls.as_ref(), cx.proxy())?;
+        // The splunk_hec_metrics sink is not offered by pipeline-service, so it is not guarded.
+        let client = create_client(GuardMode::Off, cx.proxy(), self.tls.as_ref())?;
         let healthcheck = build_healthcheck(
             self.endpoint.clone(),
             self.default_token.inner().to_owned(),
@@ -200,10 +202,11 @@ impl HecMetricsSinkConfig {
             ));
 
         let service = HecService::new(
-            http_service,
             ack_client,
             http_request_builder,
             self.acknowledgements.clone(),
+            http_service,
+            cx.mezmo_ctx.clone(),
         );
 
         let batch_settings = self.batch.into_batcher_settings()?;

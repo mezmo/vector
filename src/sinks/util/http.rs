@@ -1005,7 +1005,10 @@ mod test {
     };
 
     use super::*;
-    use crate::{config::ProxyConfig, test_util::addr::next_addr};
+    use crate::{
+        config::ProxyConfig,
+        test_util::{addr::next_addr, ssrf::call_request_error},
+    };
 
     #[test]
     fn util_http_retry_logic() {
@@ -1029,21 +1032,6 @@ mod test {
                 .should_retry_response(&response_501)
                 .is_not_retryable()
         );
-    }
-
-    /// A `CallRequest` error from a real connection attempt to a port nobody listens on.
-    async fn call_request_error() -> HttpError {
-        let (_guard, addr) = next_addr();
-        let request = Request::get(format!("http://{addr}/"))
-            .body(hyper::Body::empty())
-            .unwrap();
-        let error = HttpClient::new(None, &ProxyConfig::default())
-            .unwrap()
-            .send(request)
-            .await
-            .expect_err("nothing listens on the reserved port");
-        assert!(matches!(error, HttpError::CallRequest { .. }), "{error:?}");
-        error
     }
 
     fn blocked_address_error() -> HttpError {

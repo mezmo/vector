@@ -21,6 +21,7 @@ use crate::{
             service::TowerRequestConfig,
         },
     },
+    ssrf,
 };
 
 /// The batch config for remote write.
@@ -129,6 +130,14 @@ pub struct RemoteWriteConfig {
     #[serde(default = "default_compression")]
     #[derivative(Default(value = "default_compression()"))]
     pub compression: Compression,
+
+    /// Whether the sink may connect to loopback, private, link-local and reserved addresses.
+    ///
+    /// Set only by the platform for its own internal sinks. It is never exposed in
+    /// tenant-facing configuration.
+    #[configurable(metadata(docs::hidden))]
+    #[serde(default, skip_serializing_if = "crate::serde::is_default")]
+    pub allow_internal_destinations: bool,
 }
 
 const fn default_compression() -> Compression {
@@ -197,7 +206,15 @@ impl SinkConfig for RemoteWriteConfig {
         let quantiles = self.quantiles.clone();
         let default_namespace = self.default_namespace.clone();
 
-        let client = HttpClient::new(tls_settings, cx.proxy())?;
+        let client = if self.allow_internal_destinations {
+            HttpClient::new(tls_settings, cx.proxy())?
+        } else {
+            HttpClient::new_with_guard(
+                tls_settings,
+                cx.proxy(),
+                ssrf::user_sink_guard_mode_from_env(),
+            )?
+        };
 
         let auth = match &self.auth {
             Some(PrometheusRemoteWriteAuth::Basic { user, password }) => {

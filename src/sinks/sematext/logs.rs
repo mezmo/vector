@@ -103,6 +103,8 @@ impl SinkConfig for SematextLogsConfig {
             },
             encoding: self.encoding.clone(),
             api_version: ElasticsearchApiVersion::V6,
+            // The sematext sink is not offered by pipeline-service, so it is not guarded.
+            allow_internal_destinations: true,
             ..Default::default()
         }
         .build(cx)

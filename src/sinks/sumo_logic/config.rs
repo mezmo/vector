@@ -12,6 +12,7 @@ use crate::{
         Healthcheck, VectorSink,
         util::{BatchConfig, Compression, SinkBatchSettings},
     },
+    ssrf,
 };
 use async_trait::async_trait;
 use futures_util::FutureExt;
@@ -148,12 +149,24 @@ pub struct SumoLogicSinkConfig {
         skip_serializing_if = "crate::serde::is_default"
     )]
     acknowledgements: AcknowledgementsConfig,
+
+    /// Whether the sink may connect to loopback, private, link-local and reserved addresses.
+    ///
+    /// Set only by the platform for its own internal sinks. It is never exposed in
+    /// tenant-facing configuration.
+    #[configurable(metadata(docs::hidden))]
+    #[serde(default, skip_serializing_if = "crate::serde::is_default")]
+    pub allow_internal_destinations: bool,
 }
 
 impl SumoLogicSinkConfig {
     pub(super) fn build_client(&self, cx: SinkContext) -> crate::Result<HttpClient> {
         let tls = TlsSettings::from_options(self.tls.as_ref())?;
-        let client = HttpClient::new(tls, cx.proxy())?;
+        let client = if self.allow_internal_destinations {
+            HttpClient::new(tls, cx.proxy())?
+        } else {
+            HttpClient::new_with_guard(tls, cx.proxy(), ssrf::user_sink_guard_mode_from_env())?
+        };
         Ok(client)
     }
 }

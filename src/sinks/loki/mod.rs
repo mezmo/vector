@@ -19,6 +19,8 @@ mod integration_tests;
 mod service;
 mod sink;
 #[cfg(test)]
+mod ssrf_tests;
+#[cfg(test)]
 mod tests;
 
 #[cfg(feature = "loki-benches")]

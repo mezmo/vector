@@ -18,6 +18,8 @@ mod service;
 mod sink;
 
 #[cfg(test)]
+mod ssrf_tests;
+#[cfg(test)]
 mod tests;
 
 #[cfg(all(test, feature = "prometheus-integration-tests"))]

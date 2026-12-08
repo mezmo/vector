@@ -3,9 +3,6 @@
 
 #![allow(clippy::unwrap_used)]
 
-use futures::StreamExt;
-use mezmo::MezmoContext;
-use tokio::time::timeout;
 use vector_lib::event::{BatchStatus, LogEvent};
 
 use super::config::OpentelemetrySinkConfig;
@@ -16,8 +13,8 @@ use crate::{
     sinks::{VectorSink, util::test::load_sink},
     ssrf::{GuardMode, GuardedResolver},
     test_util::ssrf::{
-        CountingServer, RUN_TIMEOUT, blocked_total, loopback_is_public, send_event,
-        would_block_total,
+        CountingServer, blocked_total, expect_exact_user_log, loopback_is_public, proxy_config,
+        send_event, sink_context, would_block_total,
     },
 };
 
@@ -38,11 +35,7 @@ fn config_with(endpoint: &str, extra: &str) -> OpentelemetrySinkConfig {
 
 /// A sink context whose user logs are tagged with `component`.
 fn context(component: &str) -> SinkContext {
-    let id = format!("v1:mezmo_opentelemetry:sink:{component}:pipeline_1:account_1");
-    SinkContext {
-        mezmo_ctx: Some(MezmoContext::try_from(id).unwrap()),
-        ..SinkContext::default()
-    }
+    sink_context(component, "mezmo_opentelemetry")
 }
 
 /// A native OpenTelemetry log record.
@@ -61,27 +54,13 @@ async fn send_log(sink: VectorSink) -> BatchStatus {
 /// user sees why.
 async fn assert_blocked(config: OpentelemetrySinkConfig, cx: SinkContext, host: &str) {
     let component = cx.mezmo_ctx.as_ref().unwrap().component_id().to_owned();
-    let mut logs = UserLogSubscription::subscribe().into_stream();
+    let logs = UserLogSubscription::subscribe().into_stream();
     let (sink, _) = config.build(cx).await.unwrap();
 
     assert_eq!(send_log(sink).await, BatchStatus::Rejected, "{host}");
 
     let expected = format!("HTTP request error: Blocked request to restricted address: {host}");
-    let found = timeout(RUN_TIMEOUT, async {
-        while let Some(log) = logs.next().await {
-            let from_component = log
-                .get("meta.mezmo.component_id")
-                .and_then(|id| id.as_str())
-                .is_some_and(|id| id == component);
-            let message = log.get_message().and_then(|message| message.as_str());
-            if from_component && message.is_some_and(|message| message == expected) {
-                return true;
-            }
-        }
-        false
-    })
-    .await;
-    assert!(matches!(found, Ok(true)), "no user log {expected:?}");
+    expect_exact_user_log(&component, &expected, logs).await;
 }
 
 #[test]
@@ -131,13 +110,8 @@ async fn blocks_other_restricted_spellings() {
 #[tokio::test]
 async fn blocks_loopback_proxy() {
     let proxy = CountingServer::spawn().await;
-    let proxy_uri = format!("http://{}", proxy.addr());
     let cx = SinkContext {
-        proxy: ProxyConfig {
-            http: Some(proxy_uri.clone()),
-            https: Some(proxy_uri),
-            ..ProxyConfig::default()
-        },
+        proxy: proxy_config(&format!("http://{}", proxy.addr())),
         ..context("otel-proxy")
     };
 

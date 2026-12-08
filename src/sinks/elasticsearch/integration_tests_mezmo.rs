@@ -35,6 +35,7 @@ async fn elasticsearch_mezmo_message_reshaping_happens() {
         id_key: Some("my_id".into()),
         compression: Compression::None,
         batch: batch_settings(),
+        allow_internal_destinations: true,
         ..Default::default()
     };
     let common = ElasticsearchCommon::parse_single(&config)
@@ -121,6 +122,7 @@ async fn elasticsearch_mezmo_message_reshaping_does_not_happen() {
         id_key: Some("my_id".into()),
         compression: Compression::None,
         batch: batch_settings(),
+        allow_internal_destinations: true,
         ..Default::default()
     };
     let common = ElasticsearchCommon::parse_single(&config)

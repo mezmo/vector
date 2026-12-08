@@ -107,6 +107,7 @@ async fn config(
         timestamp_key: Default::default(),
         auto_extract_timestamp: None,
         endpoint_target: EndpointTarget::Event,
+        allow_internal_destinations: true,
     }
 }
 

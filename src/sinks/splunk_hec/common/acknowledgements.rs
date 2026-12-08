@@ -1,5 +1,6 @@
 use http_body::{Body as _, Collected};
 use hyper::Body;
+use mezmo::{MezmoContext, user_log_error, user_trace::MezmoUserLog};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -10,11 +11,12 @@ use std::{
 };
 use tokio::sync::{mpsc::Receiver, oneshot::Sender};
 use vector_lib::{configurable::configurable_component, event::EventStatus};
+use vrl::value::Value;
 
 use super::service::{HttpRequestBuilder, MetadataFields};
 use crate::{
     config::AcknowledgementsConfig,
-    http::HttpClient,
+    http::{HttpClient, HttpError},
     internal_events::{
         SplunkIndexerAcknowledgementAPIError, SplunkIndexerAcknowledgementAckAdded,
         SplunkIndexerAcknowledgementAcksRemoved,
@@ -78,6 +80,9 @@ pub struct HecAckStatusResponse {
 
 #[derive(Debug)]
 pub enum HecAckApiError {
+    /// The SSRF guard blocked the query, because the endpoint now resolves to a
+    /// restricted address. Holds the client's [`HttpError::BlockedAddress`].
+    BlockedAddress(HttpError),
     ClientBuildRequest,
     ClientParseResponse,
     ClientSendQuery,
@@ -86,22 +91,25 @@ pub enum HecAckApiError {
 
 struct HecAckClient {
     acks: HashMap<u64, (u8, Sender<EventStatus>)>,
-    retry_limit: u8,
     client: HttpClient,
     http_request_builder: Arc<HttpRequestBuilder>,
+    mezmo_ctx: Option<MezmoContext>,
+    retry_limit: u8,
 }
 
 impl HecAckClient {
     fn new(
-        retry_limit: u8,
         client: HttpClient,
         http_request_builder: Arc<HttpRequestBuilder>,
+        mezmo_ctx: Option<MezmoContext>,
+        retry_limit: u8,
     ) -> Self {
         Self {
             acks: HashMap::new(),
-            retry_limit,
             client,
             http_request_builder,
+            mezmo_ctx,
+            retry_limit,
         }
     }
 
@@ -127,11 +135,27 @@ impl HecAckClient {
                         .filter(|&(_ack_id, ack_status)| *ack_status)
                         .map(|(ack_id, _ack_status)| *ack_id)
                         .collect::<Vec<u64>>();
-                    self.finalize_delivered_ack_ids(acked_ack_ids.as_slice());
+                    self.finalize_ack_ids(acked_ack_ids.as_slice(), EventStatus::Delivered);
                     self.expire_ack_ids_with_status(EventStatus::Rejected);
                 }
                 Err(error) => {
                     match error {
+                        HecAckApiError::BlockedAddress(ref blocked) => {
+                            // Retrying cannot help, since the guard blocks the address on
+                            // every query, so every pending ack is finalized now. Splunk
+                            // accepted the batches but their indexing cannot be confirmed,
+                            // and `Rejected` stops sources from resending them, as on the
+                            // delivery path.
+                            user_log_error!(self.mezmo_ctx, Value::from(blocked.to_string()));
+                            emit!(SplunkIndexerAcknowledgementAPIError {
+                                message: "Acknowledgement query blocked by the SSRF guard. Rejecting pending acknowledgements.",
+                                error,
+                            });
+                            self.finalize_ack_ids(
+                                self.acks.keys().copied().collect::<Vec<_>>().as_slice(),
+                                EventStatus::Rejected,
+                            );
+                        }
                         HecAckApiError::ClientParseResponse | HecAckApiError::ClientSendQuery => {
                             // If we are permanently unable to interact with
                             // Splunk HEC indexer acknowledgements (e.g. due to
@@ -142,8 +166,9 @@ impl HecAckClient {
                                 message: "Unable to use indexer acknowledgements. Acknowledging based on initial 200 OK.",
                                 error,
                             });
-                            self.finalize_delivered_ack_ids(
+                            self.finalize_ack_ids(
                                 self.acks.keys().copied().collect::<Vec<_>>().as_slice(),
+                                EventStatus::Delivered,
                             );
                         }
                         _ => {
@@ -159,12 +184,12 @@ impl HecAckClient {
         }
     }
 
-    /// Removes successfully acked ack ids and finalizes associated events
-    fn finalize_delivered_ack_ids(&mut self, ack_ids: &[u64]) {
+    /// Removes the given ack ids and finalizes associated events with `status`
+    fn finalize_ack_ids(&mut self, ack_ids: &[u64], status: EventStatus) {
         let mut removed_count = 0.0;
         for ack_id in ack_ids {
             if let Some((_, ack_event_status_sender)) = self.acks.remove(ack_id) {
-                _ = ack_event_status_sender.send(EventStatus::Delivered);
+                _ = ack_event_status_sender.send(status);
                 removed_count += 1.0;
                 debug!(message = "Finalized ack id.", ?ack_id);
             }
@@ -236,11 +261,16 @@ impl HecAckClient {
             )
             .map_err(|_| HecAckApiError::ClientBuildRequest)?;
 
-        let response = self
-            .client
-            .send(request.map(Body::from))
-            .await
-            .map_err(|_| HecAckApiError::ServerSendQuery)?;
+        let response =
+            self.client
+                .send(request.map(Body::from))
+                .await
+                .map_err(|error| match error {
+                    blocked @ HttpError::BlockedAddress { .. } => {
+                        HecAckApiError::BlockedAddress(blocked)
+                    }
+                    _ => HecAckApiError::ServerSendQuery,
+                })?;
 
         let status = response.status();
         if status.is_success() {
@@ -261,18 +291,20 @@ impl HecAckClient {
 }
 
 pub async fn run_acknowledgements(
-    mut receiver: Receiver<(u64, Sender<EventStatus>)>,
     client: HttpClient,
     http_request_builder: Arc<HttpRequestBuilder>,
     indexer_acknowledgements: HecClientAcknowledgementsConfig,
+    mezmo_ctx: Option<MezmoContext>,
+    mut receiver: Receiver<(u64, Sender<EventStatus>)>,
 ) {
     let mut interval = tokio::time::interval(Duration::from_secs(
         indexer_acknowledgements.query_interval.get() as u64,
     ));
     let mut ack_client = HecAckClient::new(
-        indexer_acknowledgements.retry_limit.get(),
         client,
         http_request_builder,
+        mezmo_ctx,
+        indexer_acknowledgements.retry_limit.get(),
     );
 
     loop {
@@ -310,17 +342,22 @@ mod tests {
             },
             util::Compression,
         },
+        ssrf::GuardMode,
     };
 
     fn get_ack_client(retry_limit: u8) -> HecAckClient {
         let client = HttpClient::new(None, &ProxyConfig::default()).unwrap();
+        ack_client_with(client, "", retry_limit)
+    }
+
+    fn ack_client_with(client: HttpClient, endpoint: &str, retry_limit: u8) -> HecAckClient {
         let http_request_builder = HttpRequestBuilder::new(
-            String::from(""),
+            String::from(endpoint),
             EndpointTarget::default(),
             String::from(""),
             Compression::default(),
         );
-        HecAckClient::new(retry_limit, client, Arc::new(http_request_builder))
+        HecAckClient::new(client, Arc::new(http_request_builder), None, retry_limit)
     }
 
     fn populate_ack_client(
@@ -370,7 +407,7 @@ mod tests {
         let ack_ids = (0..100).collect::<Vec<u64>>();
         let ack_status_rxs = populate_ack_client(&mut ack_client, &ack_ids);
 
-        ack_client.finalize_delivered_ack_ids(ack_ids.as_slice());
+        ack_client.finalize_ack_ids(ack_ids.as_slice(), EventStatus::Delivered);
         let mut statuses = ack_status_rxs.into_iter().collect::<FuturesUnordered<_>>();
         while let Some(status) = statuses.next().await {
             assert_eq!(EventStatus::Delivered, status.unwrap());
@@ -385,6 +422,24 @@ mod tests {
 
         ack_client.decrement_retries();
         ack_client.expire_ack_ids_with_status(EventStatus::Rejected);
+        let mut statuses = ack_status_rxs.into_iter().collect::<FuturesUnordered<_>>();
+        while let Some(status) = statuses.next().await {
+            assert_eq!(EventStatus::Rejected, status.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_blocked_query_rejects_pending_acks_without_retry() {
+        // The guard rejects the IP literal before dialing, so nothing touches the network.
+        let client =
+            HttpClient::new_with_guard(None, &ProxyConfig::default(), GuardMode::Enforce).unwrap();
+        let mut ack_client = ack_client_with(client, "http://127.0.0.1:1", 30);
+        let ack_ids = (0..100).collect::<Vec<u64>>();
+        let ack_status_rxs = populate_ack_client(&mut ack_client, &ack_ids);
+
+        ack_client.run().await;
+
+        assert!(ack_client.acks.is_empty());
         let mut statuses = ack_status_rxs.into_iter().collect::<FuturesUnordered<_>>();
         while let Some(status) = statuses.next().await {
             assert_eq!(EventStatus::Rejected, status.unwrap());

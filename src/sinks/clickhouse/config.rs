@@ -4,12 +4,13 @@ use std::fmt;
 
 use http::{Request, StatusCode, Uri};
 use hyper::Body;
+use tower::ServiceExt;
 use vector_lib::codecs::encoding::format::SchemaProvider;
 use vector_lib::codecs::encoding::{ArrowStreamSerializerConfig, BatchSerializerConfig};
 
 use super::{
     request_builder::ClickhouseRequestBuilder,
-    service::{ClickhouseRetryLogic, ClickhouseServiceRequestBuilder},
+    service::{ClickhouseRetryLogic, ClickhouseServiceRequestBuilder, log_blocked_request},
     sink::{ClickhouseSink, PartitionKey},
 };
 use crate::{
@@ -18,6 +19,7 @@ use crate::{
         prelude::*,
         util::{RealtimeSizeBasedDefaultBatchSettings, UriSerde, http::HttpService},
     },
+    ssrf,
 };
 use mezmo::user_log_error;
 
@@ -135,6 +137,14 @@ pub struct ClickhouseConfig {
     #[configurable(derived)]
     #[serde(default)]
     pub query_settings: QuerySettingsConfig,
+
+    /// Whether the sink may connect to loopback, private, link-local and reserved addresses.
+    ///
+    /// Set only by the platform for its own internal sinks. It is never exposed in
+    /// tenant-facing configuration.
+    #[configurable(metadata(docs::hidden))]
+    #[serde(default, skip_serializing_if = "crate::serde::is_default")]
+    pub allow_internal_destinations: bool,
 }
 
 /// Query settings for the `clickhouse` sink.
@@ -201,7 +211,15 @@ impl SinkConfig for ClickhouseConfig {
 
         let tls_settings = TlsSettings::from_options(self.tls.as_ref())?;
 
-        let client = HttpClient::new(tls_settings, &cx.proxy)?;
+        let client = if self.allow_internal_destinations {
+            HttpClient::new(tls_settings, cx.proxy())?
+        } else {
+            HttpClient::new_with_guard(
+                tls_settings,
+                cx.proxy(),
+                ssrf::user_sink_guard_mode_from_env(),
+            )?
+        };
 
         let clickhouse_service_request_builder = ClickhouseServiceRequestBuilder {
             auth: auth.clone(),
@@ -218,9 +236,10 @@ impl SinkConfig for ClickhouseConfig {
 
         let request_limits = self.request.into_settings();
 
+        let ctx = cx.mezmo_ctx.clone();
         let service = ServiceBuilder::new()
             .settings(request_limits, ClickhouseRetryLogic::default())
-            .service(service);
+            .service(service.map_err(move |error| log_blocked_request(&ctx, error)));
 
         let batch_settings = self.batch.into_batcher_settings()?;
 
