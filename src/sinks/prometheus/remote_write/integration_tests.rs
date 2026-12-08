@@ -39,6 +39,7 @@ async fn insert_metrics(url: &str) {
                 ca_file: Some(tls::TEST_PEM_CA_PATH.into()),
                 ..Default::default()
             }),
+            allow_internal_destinations: true,
             ..Default::default()
         };
         let events = create_events(0..5, |n| n * 11.0);

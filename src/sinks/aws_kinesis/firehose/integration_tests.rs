@@ -88,6 +88,7 @@ async fn firehose_put_records_without_partition_key() {
             ..Default::default()
         },
         aws: Some(region),
+        allow_internal_destinations: true,
         ..Default::default()
     };
     let common = ElasticsearchCommon::parse_single(&config)
@@ -200,6 +201,7 @@ async fn firehose_put_records_with_partition_key() {
             ..Default::default()
         },
         aws: Some(region),
+        allow_internal_destinations: true,
         ..Default::default()
     };
     let common = ElasticsearchCommon::parse_single(&config)

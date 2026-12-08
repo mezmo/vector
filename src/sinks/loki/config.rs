@@ -7,6 +7,7 @@ use crate::{
     http::{Auth, HttpClient, MaybeAuth},
     schema,
     sinks::{prelude::*, util::UriSerde},
+    ssrf,
 };
 
 const fn default_compression() -> Compression {
@@ -119,6 +120,14 @@ pub struct LokiConfig {
         skip_serializing_if = "crate::serde::is_default"
     )]
     acknowledgements: AcknowledgementsConfig,
+
+    /// Whether the sink may connect to loopback, private, link-local and reserved addresses.
+    ///
+    /// Set only by the platform for its own internal sinks. It is never exposed in
+    /// tenant-facing configuration.
+    #[configurable(metadata(docs::hidden))]
+    #[serde(default, skip_serializing_if = "crate::serde::is_default")]
+    pub allow_internal_destinations: bool,
 }
 
 fn loki_labels_examples() -> HashMap<String, String> {
@@ -204,7 +213,11 @@ impl GenerateConfig for LokiConfig {
 impl LokiConfig {
     pub(super) fn build_client(&self, cx: SinkContext) -> crate::Result<HttpClient> {
         let tls = TlsSettings::from_options(self.tls.as_ref())?;
-        let client = HttpClient::new(tls, cx.proxy())?;
+        let client = if self.allow_internal_destinations {
+            HttpClient::new(tls, cx.proxy())?
+        } else {
+            HttpClient::new_with_guard(tls, cx.proxy(), ssrf::user_sink_guard_mode_from_env())?
+        };
         Ok(client)
     }
 }
@@ -233,7 +246,7 @@ impl SinkConfig for LokiConfig {
             ..self.clone()
         };
 
-        let sink = LokiSink::new(config.clone(), client.clone())?;
+        let sink = LokiSink::new(client.clone(), config.clone(), cx.mezmo_ctx.clone())?;
 
         let healthcheck = healthcheck(config, client, cx.clone()).boxed();
 

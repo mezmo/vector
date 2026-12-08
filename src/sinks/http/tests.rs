@@ -947,8 +947,7 @@ async fn build_sink(extra_config: &str) -> (std::net::SocketAddr, crate::sinks::
 mod ssrf {
     use std::{str::FromStr, sync::atomic::Ordering};
 
-    use futures::{Stream, StreamExt, channel::mpsc};
-    use mezmo::MezmoContext;
+    use futures::{StreamExt, channel::mpsc};
     use tokio::time::timeout;
     use vector_lib::event::{BatchNotifier, BatchStatus, Event, EventArray, LogEvent};
 
@@ -959,7 +958,8 @@ mod ssrf {
         sinks::{http::config::HttpSinkConfig, util::UriSerde},
         ssrf::{GuardMode, GuardedResolver},
         test_util::ssrf::{
-            CountingServer, RUN_TIMEOUT, blocked_total, loopback_is_public, send_event,
+            CountingServer, RUN_TIMEOUT, blocked_total, expect_health_check_blocked,
+            expect_user_log, loopback_is_public, proxy_config, send_event, sink_context,
             spawn_connect_proxy, spawn_tls_server, would_block_total,
         },
         tls::{MaybeTlsSettings, TEST_PEM_CA_PATH, TlsConfig},
@@ -984,19 +984,7 @@ mod ssrf {
 
     /// A sink context whose user logs are tagged with `component`.
     fn context(component: &str) -> SinkContext {
-        let id = format!("v1:http:sink:{component}:pipeline_1:account_1");
-        SinkContext {
-            mezmo_ctx: Some(MezmoContext::try_from(id).unwrap()),
-            ..SinkContext::default()
-        }
-    }
-
-    fn proxy_config(proxy: &str) -> ProxyConfig {
-        ProxyConfig {
-            http: Some(proxy.to_owned()),
-            https: Some(proxy.to_owned()),
-            ..ProxyConfig::default()
-        }
+        sink_context(component, "http")
     }
 
     /// A guarded client that treats loopback as public, so a loopback server stands in
@@ -1028,35 +1016,6 @@ mod ssrf {
             "{host}"
         );
         expect_user_log(&component, &format!("{BLOCKED}: {host}"), logs).await;
-    }
-
-    /// Waits for a user log from `component` whose message contains `expected`.
-    async fn expect_user_log(
-        component: &str,
-        expected: &str,
-        mut logs: impl Stream<Item = LogEvent> + Unpin,
-    ) {
-        let found = timeout(RUN_TIMEOUT, async {
-            while let Some(log) = logs.next().await {
-                let from_component = log
-                    .get("meta.mezmo.component_id")
-                    .and_then(|id| id.as_str())
-                    .is_some_and(|id| id == component);
-                let matches = log
-                    .get_message()
-                    .and_then(|message| message.as_str())
-                    .is_some_and(|message| message.contains(expected));
-                if from_component && matches {
-                    return true;
-                }
-            }
-            false
-        })
-        .await;
-        assert!(
-            matches!(found, Ok(true)),
-            "no user log from {component} containing {expected:?}"
-        );
     }
 
     #[test]
@@ -1140,12 +1099,7 @@ mod ssrf {
         cx.healthcheck.uri = Some(UriSerde::from_str(uri).unwrap());
 
         let (_sink, healthcheck) = config(uri).build(cx).await.unwrap();
-        let error = timeout(RUN_TIMEOUT, healthcheck)
-            .await
-            .unwrap()
-            .expect_err("the health check must be blocked");
-
-        assert_eq!(error.to_string(), format!("{BLOCKED}: {host}"));
+        expect_health_check_blocked(healthcheck, host).await;
     }
 
     #[tokio::test]

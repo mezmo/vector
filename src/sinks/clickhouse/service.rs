@@ -61,6 +61,19 @@ impl RetryLogic for ClickhouseRetryLogic {
     }
 }
 
+/// Sends `error` to the Mezmo user logs if the SSRF guard blocked the request, and returns
+/// it unchanged.
+///
+/// Only a blocked destination is logged, because the user can act on it. Other ClickHouse
+/// errors and responses are not logged: a transport error would repeat on every retry, and
+/// a response body can echo row data.
+pub(super) fn log_blocked_request(ctx: &Option<MezmoContext>, error: crate::Error) -> crate::Error {
+    if let Some(blocked @ HttpError::BlockedAddress { .. }) = error.downcast_ref::<HttpError>() {
+        user_log_error!(ctx, Value::from(blocked.to_string()));
+    }
+    error
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct ClickhouseServiceRequestBuilder {
     pub(super) auth: Option<Auth>,

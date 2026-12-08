@@ -260,6 +260,7 @@ mod test {
         let sink = RemoteWriteConfig {
             endpoint: format!("{}://localhost:{}/", proto, address.port()),
             tls: tls.map(|tls| tls.options),
+            allow_internal_destinations: true,
             ..Default::default()
         };
         let (sink, _) = sink
@@ -455,6 +456,7 @@ mod test {
 
         let sink = RemoteWriteConfig {
             endpoint: format!("http://localhost:{}/", address.port()),
+            allow_internal_destinations: true,
             ..Default::default()
         };
         let (sink, _) = sink
@@ -683,6 +685,7 @@ mod test {
 
         let sink = RemoteWriteConfig {
             endpoint: format!("http://localhost:{}/api/v1/write", address.port()),
+            allow_internal_destinations: true,
             ..Default::default()
         };
         let (sink, _) = sink

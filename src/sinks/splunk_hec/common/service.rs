@@ -7,6 +7,7 @@ use std::{
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use http::Request;
+use mezmo::MezmoContext;
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -50,19 +51,21 @@ where
     S::Error: fmt::Debug + Into<crate::Error> + Send,
 {
     pub fn new(
-        inner: S,
         ack_client: Option<HttpClient>,
         http_request_builder: Arc<HttpRequestBuilder>,
         indexer_acknowledgements: HecClientAcknowledgementsConfig,
+        inner: S,
+        mezmo_ctx: Option<MezmoContext>,
     ) -> Self {
         let max_pending_acks = indexer_acknowledgements.max_pending_acks.get();
         let tx = if let Some(ack_client) = ack_client {
             let (tx, rx) = mpsc::channel(128);
             tokio::spawn(run_acknowledgements(
-                rx,
                 ack_client,
                 Arc::clone(&http_request_builder),
                 indexer_acknowledgements,
+                mezmo_ctx,
+                rx,
             ));
             Some(tx)
         } else {
@@ -337,10 +340,11 @@ mod tests {
             SinkContext::default(),
         );
         HecService::new(
-            http_service,
             Some(client),
             http_request_builder,
             acknowledgements_config,
+            http_service,
+            None,
         )
     }
 

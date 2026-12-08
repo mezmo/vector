@@ -100,8 +100,9 @@ impl RetryLogic for ElasticsearchRetryLogic {
     type Request = ElasticsearchRequest;
     type Response = ElasticsearchResponse;
 
-    fn is_retriable_error(&self, _error: &Self::Error) -> bool {
-        true
+    fn is_retriable_error(&self, error: &Self::Error) -> bool {
+        // Retrying cannot reach a destination the SSRF guard blocks.
+        !matches!(error, HttpError::BlockedAddress { .. })
     }
 
     fn should_retry_response(

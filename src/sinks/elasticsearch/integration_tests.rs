@@ -127,6 +127,7 @@ async fn ensure_pipeline_in_params() {
         },
         pipeline: Some(pipeline.clone()),
         batch: batch_settings(),
+        allow_internal_destinations: true,
         ..Default::default()
     };
     let common = ElasticsearchCommon::parse_single(&config)
@@ -152,6 +153,7 @@ async fn ensure_empty_pipeline_not_in_params() {
         },
         pipeline: Some(pipeline.clone()),
         batch: batch_settings(),
+        allow_internal_destinations: true,
         ..Default::default()
     };
     let common = ElasticsearchCommon::parse_single(&config)
@@ -174,6 +176,7 @@ async fn structures_events_correctly() {
         id_key: Some("my_id".into()),
         compression: Compression::None,
         batch: batch_settings(),
+        allow_internal_destinations: true,
         ..Default::default()
     };
     let common = ElasticsearchCommon::parse_single(&config)
@@ -257,6 +260,7 @@ async fn auto_version_http() {
         compression: Compression::None,
         api_version: ElasticsearchApiVersion::Auto,
         batch: batch_settings(),
+        allow_internal_destinations: true,
         ..Default::default()
     };
     _ = ElasticsearchCommon::parse_single(&config)
@@ -283,6 +287,7 @@ async fn auto_version_https() {
         }),
         api_version: ElasticsearchApiVersion::Auto,
         batch: batch_settings(),
+        allow_internal_destinations: true,
         ..Default::default()
     };
     _ = ElasticsearchCommon::parse_single(&config)
@@ -307,6 +312,7 @@ async fn auto_version_aws() {
         aws: Some(RegionOrEndpoint::with_region(String::from("us-east-1"))),
         api_version: ElasticsearchApiVersion::Auto,
         batch: batch_settings(),
+        allow_internal_destinations: true,
         ..Default::default()
     };
 
@@ -325,6 +331,7 @@ async fn insert_events_over_http() {
             doc_type: "log_lines".into(),
             compression: Compression::None,
             batch: batch_settings(),
+            allow_internal_destinations: true,
             ..Default::default()
         },
         TestType::Normal,
@@ -343,6 +350,7 @@ async fn insert_events_with_data_volume() {
             doc_type: "log_lines".into(),
             compression: Compression::None,
             batch: batch_settings(),
+            allow_internal_destinations: true,
             ..Default::default()
         },
         TestType::DataVolume,
@@ -361,6 +369,7 @@ async fn insert_events_over_http_with_gzip_compression() {
             doc_type: "log_lines".into(),
             compression: Compression::gzip_default(),
             batch: batch_settings(),
+            allow_internal_destinations: true,
             ..Default::default()
         },
         TestType::Normal,
@@ -387,6 +396,7 @@ async fn insert_events_over_https() {
                 ..Default::default()
             }),
             batch: batch_settings(),
+            allow_internal_destinations: true,
             ..Default::default()
         },
         TestType::Normal,
@@ -413,6 +423,7 @@ async fn insert_events_on_aws() {
             aws: Some(RegionOrEndpoint::with_region(String::from("us-east-1"))),
             api_version: ElasticsearchApiVersion::V6,
             batch: batch_settings(),
+            allow_internal_destinations: true,
             ..Default::default()
         },
         TestType::Normal,
@@ -440,6 +451,7 @@ async fn insert_events_on_aws_with_compression() {
             compression: Compression::gzip_default(),
             api_version: ElasticsearchApiVersion::V6,
             batch: batch_settings(),
+            allow_internal_destinations: true,
             ..Default::default()
         },
         TestType::Normal,
@@ -458,6 +470,7 @@ async fn insert_events_with_failure() {
             doc_type: "log_lines".into(),
             compression: Compression::None,
             batch: batch_settings(),
+            allow_internal_destinations: true,
             ..Default::default()
         },
         TestType::Error,
@@ -476,6 +489,7 @@ async fn insert_events_with_failure_and_gzip_compression() {
             doc_type: "log_lines".into(),
             compression: Compression::gzip_default(),
             batch: batch_settings(),
+            allow_internal_destinations: true,
             ..Default::default()
         },
         TestType::Error,
@@ -498,6 +512,7 @@ async fn insert_events_in_data_stream() {
             ..Default::default()
         },
         batch: batch_settings(),
+        allow_internal_destinations: true,
         ..Default::default()
     };
     let common = ElasticsearchCommon::parse_single(&cfg)
@@ -533,6 +548,7 @@ async fn distributed_insert_events() {
             ..Default::default()
         }),
         batch: batch_settings(),
+        allow_internal_destinations: true,
         ..Default::default()
     };
     config.bulk = BulkConfig {
@@ -564,6 +580,7 @@ async fn distributed_insert_events_failover() {
             ..Default::default()
         }),
         batch: batch_settings(),
+        allow_internal_destinations: true,
         ..Default::default()
     };
     config.bulk = BulkConfig {

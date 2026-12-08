@@ -8,6 +8,8 @@ pub mod service;
 pub mod sink;
 
 #[cfg(test)]
+mod ssrf_tests;
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]

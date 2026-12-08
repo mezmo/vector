@@ -16,3 +16,5 @@ mod integration_tests;
 mod request_builder;
 mod service;
 mod sink;
+#[cfg(test)]
+mod ssrf_tests;

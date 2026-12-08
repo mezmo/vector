@@ -14,7 +14,9 @@ use std::{
     time::Duration,
 };
 
+use futures::{FutureExt, Stream, StreamExt};
 use hyper::{Body, Request, Response, Server, service::make_service_fn};
+use mezmo::MezmoContext;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -23,7 +25,10 @@ use tokio::{
 use vector_lib::event::{BatchNotifier, BatchStatus, Event, LogEvent, MetricValue};
 
 use crate::{
-    sinks::VectorSink,
+    config::{ProxyConfig, SinkContext},
+    http::{HttpClient, HttpError},
+    sinks::{Healthcheck, VectorSink},
+    test_util::addr::next_addr,
     tls::{MaybeTlsSettings, TlsEnableableConfig},
 };
 
@@ -188,15 +193,143 @@ pub fn loopback_is_public(addr: IpAddr) -> bool {
 }
 
 /// Sends `event` through `sink` and returns how its batch was finalized.
-pub async fn send_event(event: LogEvent, sink: VectorSink) -> BatchStatus {
+pub async fn send_event(event: impl Into<Event>, sink: VectorSink) -> BatchStatus {
     let (batch, receiver) = BatchNotifier::new_with_receiver();
-    let event = Event::Log(event.with_batch_notifier(&batch));
+    let event = event.into().with_batch_notifier(&batch);
     drop(batch);
     timeout(RUN_TIMEOUT, sink.run_events([event]))
         .await
         .expect("the sink must finish without retrying")
         .unwrap();
     receiver.await
+}
+
+/// A sink context whose user logs are tagged with `component`.
+///
+/// User logs go through one process-wide broadcast, so every test passes its own
+/// `component` and never matches another test's log.
+pub fn sink_context(component: &str, sink_type: &str) -> SinkContext {
+    let id = format!("v1:{sink_type}:sink:{component}:pipeline_1:account_1");
+    SinkContext {
+        mezmo_ctx: Some(MezmoContext::try_from(id).unwrap()),
+        ..SinkContext::default()
+    }
+}
+
+/// A proxy configuration that sends both HTTP and HTTPS traffic through `proxy`.
+pub fn proxy_config(proxy: &str) -> ProxyConfig {
+    ProxyConfig {
+        http: Some(proxy.to_owned()),
+        https: Some(proxy.to_owned()),
+        ..ProxyConfig::default()
+    }
+}
+
+/// Waits for a user log from `component` whose message contains `expected`.
+///
+/// Sinks wrap the guard's error in their own text, so most callers match a part of it.
+pub async fn expect_user_log(
+    component: &str,
+    expected: &str,
+    logs: impl Stream<Item = LogEvent> + Unpin,
+) {
+    let found = wait_for_user_log(component, |message| message.contains(expected), logs).await;
+    assert!(
+        found,
+        "no user log from {component} containing {expected:?}"
+    );
+}
+
+/// Waits for a user log from `component` whose message is exactly `expected`.
+pub async fn expect_exact_user_log(
+    component: &str,
+    expected: &str,
+    logs: impl Stream<Item = LogEvent> + Unpin,
+) {
+    let found = wait_for_user_log(component, |message| message == expected, logs).await;
+    assert!(found, "no user log from {component} equal to {expected:?}");
+}
+
+/// Whether a user log from `component` whose message satisfies `is_match` arrives within
+/// [`RUN_TIMEOUT`].
+async fn wait_for_user_log(
+    component: &str,
+    is_match: impl Fn(&str) -> bool,
+    mut logs: impl Stream<Item = LogEvent> + Unpin,
+) -> bool {
+    let found = timeout(RUN_TIMEOUT, async {
+        while let Some(log) = logs.next().await {
+            if is_from(&log, component)
+                && log
+                    .get_message()
+                    .and_then(|message| message.as_str())
+                    .is_some_and(|message| is_match(&message))
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    matches!(found, Ok(true))
+}
+
+/// The messages of the user logs from `component` already delivered to `logs`.
+///
+/// A sink sends its user logs before its batch is finalized, so once [`send_event`]
+/// returns, every log the batch caused is here.
+pub fn pending_user_logs(
+    component: &str,
+    mut logs: impl Stream<Item = LogEvent> + Unpin,
+) -> Vec<String> {
+    // Unconstrained, so tokio's coop budget cannot end the drain early and let a
+    // negative assertion pass without seeing every queued log.
+    std::iter::from_fn(|| {
+        tokio::task::unconstrained(logs.next())
+            .now_or_never()
+            .flatten()
+    })
+    .filter(|log| is_from(log, component))
+    .map(|log| {
+        log.get_message()
+            .map(|message| message.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    })
+    .collect()
+}
+
+fn is_from(log: &LogEvent, component: &str) -> bool {
+    log.get("meta.mezmo.component_id")
+        .and_then(|id| id.as_str())
+        .is_some_and(|id| id == component)
+}
+
+/// Asserts that `healthcheck` fails because the guard blocked its connection to `host`.
+pub async fn expect_health_check_blocked(healthcheck: Healthcheck, host: &str) {
+    let error = timeout(RUN_TIMEOUT, healthcheck)
+        .await
+        .expect("the health check must finish")
+        .expect_err("the health check must be blocked");
+
+    assert_eq!(
+        error.to_string(),
+        format!("Blocked request to restricted address: {host}")
+    );
+}
+
+/// A `CallRequest` error from a real connection attempt to a port nobody listens on.
+pub async fn call_request_error() -> HttpError {
+    let (_guard, addr) = next_addr();
+    let request = Request::get(format!("http://{addr}/"))
+        .body(Body::empty())
+        .unwrap();
+    let error = HttpClient::new(None, &ProxyConfig::default())
+        .unwrap()
+        .send(request)
+        .await
+        .expect_err("nothing listens on the reserved port");
+    assert!(matches!(error, HttpError::CallRequest { .. }), "{error:?}");
+    error
 }
 
 /// The `ssrf_guard_blocked_total` count on this thread's test registry.

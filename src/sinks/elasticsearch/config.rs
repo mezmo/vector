@@ -32,6 +32,7 @@ use crate::{
             service::HealthConfig,
         },
     },
+    ssrf::{self, GuardMode},
     template::Template,
     tls::TlsConfig,
     transforms::metric_to_log::MetricToLogConfig,
@@ -221,6 +222,14 @@ pub struct ElasticsearchConfig {
     )]
     #[configurable(derived)]
     pub acknowledgements: AcknowledgementsConfig,
+
+    /// Whether the sink may connect to loopback, private, link-local and reserved addresses.
+    ///
+    /// Set only by the platform for its own internal sinks. It is never exposed in
+    /// tenant-facing configuration.
+    #[configurable(metadata(docs::hidden))]
+    #[serde(default, skip_serializing_if = "crate::serde::is_default")]
+    pub allow_internal_destinations: bool,
 }
 
 fn default_doc_type() -> String {
@@ -258,11 +267,22 @@ impl Default for ElasticsearchConfig {
             data_stream: None,
             metrics: None,
             acknowledgements: Default::default(),
+            allow_internal_destinations: false,
         }
     }
 }
 
 impl ElasticsearchConfig {
+    /// The SSRF guard mode of every client the sink builds, including the one that probes
+    /// the API version.
+    pub(super) fn guard_mode(&self) -> GuardMode {
+        if self.allow_internal_destinations {
+            GuardMode::Off
+        } else {
+            ssrf::user_sink_guard_mode_from_env()
+        }
+    }
+
     pub fn common_mode(&self) -> crate::Result<ElasticsearchCommonMode> {
         match self.mode {
             ElasticsearchMode::Bulk => Ok(ElasticsearchCommonMode::Bulk {
@@ -544,7 +564,8 @@ impl SinkConfig for ElasticsearchConfig {
         let commons = ElasticsearchCommon::parse_many(self, cx.proxy()).await?;
         let common = commons[0].clone();
 
-        let client = HttpClient::new(common.tls_settings.clone(), cx.proxy())?;
+        let client =
+            HttpClient::new_with_guard(common.tls_settings.clone(), cx.proxy(), self.guard_mode())?;
 
         let request_limits = self.request.tower.into_settings();
 

@@ -1417,6 +1417,7 @@ mod tests {
             timestamp_key: None,
             auto_extract_timestamp: None,
             endpoint_target: Default::default(),
+            allow_internal_destinations: true,
         }
         .build(SinkContext::default())
         .await

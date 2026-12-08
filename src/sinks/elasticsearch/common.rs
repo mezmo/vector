@@ -21,6 +21,7 @@ use crate::{
         },
         util::{UriSerde, auth::Auth, http::RequestConfig},
     },
+    ssrf::GuardMode,
     tls::TlsSettings,
     transforms::metric_to_log::MetricToLog,
 };
@@ -127,6 +128,7 @@ impl ElasticsearchCommon {
         let bulk_uri = bulk_url.parse::<Uri>().unwrap();
 
         let tls_settings = TlsSettings::from_options(config.tls.as_ref())?;
+        let guard = config.guard_mode();
         let config = config.clone();
         let request = config.request;
 
@@ -156,13 +158,14 @@ impl ElasticsearchCommon {
                 ElasticsearchApiVersion::V8 => 8,
                 ElasticsearchApiVersion::Auto => {
                     match get_version(
-                        &base_url,
                         auth.as_ref(),
+                        &base_url,
+                        guard,
+                        proxy_config,
+                        &request,
                         #[cfg(feature = "aws-core")]
                         &service_type,
-                        &request,
                         &tls_settings,
-                        proxy_config,
                     )
                     .await
                     {
@@ -383,12 +386,13 @@ pub async fn sign_request(
 }
 
 async fn get_version(
-    base_url: &str,
     auth: Option<&Auth>,
-    #[cfg(feature = "aws-core")] service_type: &OpenSearchServiceType,
-    request: &RequestConfig,
-    tls_settings: &TlsSettings,
+    base_url: &str,
+    guard: GuardMode,
     proxy_config: &ProxyConfig,
+    request: &RequestConfig,
+    #[cfg(feature = "aws-core")] service_type: &OpenSearchServiceType,
+    tls_settings: &TlsSettings,
 ) -> crate::Result<usize> {
     #[derive(Deserialize)]
     struct Version {
@@ -399,7 +403,9 @@ async fn get_version(
         version: Option<Version>,
     }
 
-    let client = HttpClient::new(tls_settings.clone(), proxy_config)?;
+    // Built here, so a client-build error falls back to an assumed version like any other
+    // probe error.
+    let client = HttpClient::new_with_guard(tls_settings.clone(), proxy_config, guard)?;
     let response = get(
         base_url,
         auth,

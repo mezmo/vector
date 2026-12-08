@@ -37,6 +37,7 @@ async fn build_sink(codec: &str, remove_timestamp: bool) -> (uuid::Uuid, VectorS
     let config = format!(
         r#"
             endpoint = "{}"
+            allow_internal_destinations = true
             labels = {{test_name = "placeholder"}}
             encoding.codec = "{codec}"
             remove_timestamp = {remove_timestamp}
@@ -66,6 +67,7 @@ async fn build_sink_with_compression(codec: &str, compression: &str) -> (uuid::U
     let config = format!(
         r#"
             endpoint = "{}"
+            allow_internal_destinations = true
             labels = {{test_name = "placeholder"}}
             encoding.codec = "{}"
             compression = "{}"
@@ -323,8 +325,10 @@ async fn many_streams() {
     let stream1 = uuid::Uuid::new_v4();
     let stream2 = uuid::Uuid::new_v4();
 
-    let config = format!("endpoint = \"{}\"", loki_address())
-        + r#"
+    let config = format!(
+        "endpoint = \"{}\"\nallow_internal_destinations = true",
+        loki_address()
+    ) + r#"
             labels = {test_name = "{{ stream_id }}"}
             encoding.codec = "text"
             tenant_id = "default"
@@ -383,8 +387,10 @@ async fn many_streams() {
 async fn interpolate_stream_key() {
     let stream = uuid::Uuid::new_v4();
 
-    let config = format!("endpoint = \"{}\"", loki_address())
-        + r#"
+    let config = format!(
+        "endpoint = \"{}\"\nallow_internal_destinations = true",
+        loki_address()
+    ) + r#"
             labels = {"{{ stream_key }}" = "placeholder"}
             encoding.codec = "text"
             tenant_id = "default"
@@ -430,8 +436,10 @@ async fn interpolate_stream_key() {
 async fn many_tenants() {
     let stream = uuid::Uuid::new_v4();
 
-    let config = format!("endpoint = \"{}\"", loki_address())
-        + r#"
+    let config = format!(
+        "endpoint = \"{}\"\nallow_internal_destinations = true",
+        loki_address()
+    ) + r#"
             labels = {test_name = "placeholder"}
             encoding.codec = "text"
             tenant_id = "{{ tenant_id }}"
@@ -621,8 +629,10 @@ async fn test_out_of_order_events(
     crate::test_util::trace_init();
     let stream = uuid::Uuid::new_v4();
 
-    let config = format!("endpoint = \"{}\"", loki_address())
-        + r#"
+    let config = format!(
+        "endpoint = \"{}\"\nallow_internal_destinations = true",
+        loki_address()
+    ) + r#"
             labels = {test_name = "placeholder"}
             encoding.codec = "text"
             tenant_id = "default"

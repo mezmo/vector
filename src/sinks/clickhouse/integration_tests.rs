@@ -61,6 +61,7 @@ async fn insert_events() {
             retry_attempts: 1,
             ..Default::default()
         },
+        allow_internal_destinations: true,
         ..Default::default()
     };
 
@@ -111,6 +112,7 @@ async fn skip_unknown_fields() {
             retry_attempts: 1,
             ..Default::default()
         },
+        allow_internal_destinations: true,
         ..Default::default()
     };
 
@@ -157,6 +159,7 @@ async fn insert_events_unix_timestamps() {
             retry_attempts: 1,
             ..Default::default()
         },
+        allow_internal_destinations: true,
         ..Default::default()
     };
 
@@ -208,6 +211,7 @@ async fn insert_events_unix_timestamps_toml_config() {
 host = "{host}"
 table = "{table}"
 compression = "none"
+allow_internal_destinations = true
 [request]
 retry_attempts = 1
 [batch]
@@ -268,6 +272,7 @@ async fn no_retry_on_incorrect_data() {
         table: table.clone().try_into().unwrap(),
         compression: Compression::None,
         batch,
+        allow_internal_destinations: true,
         ..Default::default()
     };
 
@@ -318,6 +323,7 @@ async fn no_retry_on_incorrect_data_warp() {
         endpoint: host.parse().unwrap(),
         table: random_table_name().try_into().unwrap(),
         batch,
+        allow_internal_destinations: true,
         ..Default::default()
     };
     let (sink, _hc) = config.build(SinkContext::default()).await.unwrap();
@@ -357,6 +363,7 @@ async fn templated_table() {
         endpoint: host.parse().unwrap(),
         table: "{{ .table }}".try_into().unwrap(),
         batch,
+        allow_internal_destinations: true,
         ..Default::default()
     };
 
@@ -508,6 +515,7 @@ async fn insert_events_arrow_format() {
             retry_attempts: 1,
             ..Default::default()
         },
+        allow_internal_destinations: true,
         ..Default::default()
     };
 
@@ -580,6 +588,7 @@ async fn insert_events_arrow_with_schema_fetching() {
             retry_attempts: 1,
             ..Default::default()
         },
+        allow_internal_destinations: true,
         ..Default::default()
     };
 
@@ -649,6 +658,7 @@ async fn test_complex_types() {
             retry_attempts: 1,
             ..Default::default()
         },
+        allow_internal_destinations: true,
         ..Default::default()
     };
 
@@ -1223,6 +1233,7 @@ async fn test_missing_required_field_emits_null_constraint_error() {
             retry_attempts: 1,
             ..Default::default()
         },
+        allow_internal_destinations: true,
         ..Default::default()
     };
 
@@ -1317,6 +1328,7 @@ async fn arrow_schema_excludes_non_insertable_columns() {
             retry_attempts: 1,
             ..Default::default()
         },
+        allow_internal_destinations: true,
         ..Default::default()
     };
 

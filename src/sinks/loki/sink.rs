@@ -17,6 +17,7 @@ use crate::{
         LokiEventUnlabeledError, LokiOutOfOrderEventDroppedError, LokiOutOfOrderEventRewritten,
         LokiTimestampNonParsableEventsDropped, SinkRequestBuildError,
     },
+    mezmo::user_trace::MezmoLoggingService,
     sinks::{loki::event::LokiBatchEncoding, prelude::*},
 };
 
@@ -429,13 +430,17 @@ pub struct LokiSink {
     pub(super) encoder: EventEncoder,
     batch_settings: BatcherSettings,
     out_of_order_action: OutOfOrderAction,
-    service: Svc<LokiService, LokiRetryLogic>,
+    service: Svc<MezmoLoggingService<LokiService>, LokiRetryLogic>,
     protocol: &'static str,
 }
 
 impl LokiSink {
     #[allow(clippy::missing_const_for_fn)] // const cannot run destructor
-    pub fn new(config: LokiConfig, client: HttpClient) -> crate::Result<Self> {
+    pub fn new(
+        client: HttpClient,
+        config: LokiConfig,
+        mezmo_ctx: Option<MezmoContext>,
+    ) -> crate::Result<Self> {
         let compression = config.compression;
 
         // if Vector is configured to allow events with out of order timestamps, then we can
@@ -458,12 +463,10 @@ impl LokiSink {
         let protocol = get_http_scheme_from_uri(&config.endpoint.uri);
         let service = tower::ServiceBuilder::new()
             .settings(request_limits, LokiRetryLogic)
-            .service(LokiService::new(
-                client,
-                config.endpoint,
-                config.path,
-                config.auth,
-            )?);
+            .service(MezmoLoggingService::new(
+                LokiService::new(client, config.endpoint, config.path, config.auth)?,
+                mezmo_ctx,
+            ));
 
         let transformer = config.encoding.transformer();
         let serializer = config.encoding.build()?;

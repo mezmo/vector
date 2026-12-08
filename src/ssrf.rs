@@ -66,7 +66,16 @@ const fn effective_mode(local_deploy: bool, requested: GuardMode) -> GuardMode {
     }
 }
 
-#[cfg(any(feature = "sinks-http", feature = "sinks-mezmo_opentelemetry"))]
+#[cfg(any(
+    feature = "sinks-clickhouse",
+    feature = "sinks-elasticsearch",
+    feature = "sinks-http",
+    feature = "sinks-loki",
+    feature = "sinks-mezmo_opentelemetry",
+    feature = "sinks-prometheus",
+    feature = "sinks-splunk_hec",
+    feature = "sinks-sumo_logic",
+))]
 pub(crate) use user_sink::user_sink_guard_mode_from_env;
 
 /// Looks up an environment variable by name.
@@ -96,7 +105,16 @@ fn read_local_deploy(env: EnvLookup) -> bool {
 }
 
 /// The guard mode of user-facing sinks that accept an endpoint URL.
-#[cfg(any(feature = "sinks-http", feature = "sinks-mezmo_opentelemetry"))]
+#[cfg(any(
+    feature = "sinks-clickhouse",
+    feature = "sinks-elasticsearch",
+    feature = "sinks-http",
+    feature = "sinks-loki",
+    feature = "sinks-mezmo_opentelemetry",
+    feature = "sinks-prometheus",
+    feature = "sinks-splunk_hec",
+    feature = "sinks-sumo_logic",
+))]
 mod user_sink {
     use std::{ffi::OsStr, sync::OnceLock};
 
