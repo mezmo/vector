@@ -40,9 +40,10 @@ type BlockedPredicate = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
 type BoxError = Box<dyn Error + Send + Sync>;
 
 /// How a guarded client treats a destination in a restricted range.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GuardMode {
     /// Reject the connection.
+    #[default]
     Enforce,
     /// Skip the checks.
     Off,
@@ -67,6 +68,7 @@ const fn effective_mode(local_deploy: bool, requested: GuardMode) -> GuardMode {
 }
 
 #[cfg(any(
+    feature = "sinks-azure_blob",
     feature = "sinks-clickhouse",
     feature = "sinks-elasticsearch",
     feature = "sinks-http",
@@ -106,6 +108,7 @@ fn read_local_deploy(env: EnvLookup) -> bool {
 
 /// The guard mode of user-facing sinks that accept an endpoint URL.
 #[cfg(any(
+    feature = "sinks-azure_blob",
     feature = "sinks-clickhouse",
     feature = "sinks-elasticsearch",
     feature = "sinks-http",
@@ -506,6 +509,19 @@ impl Service<Name> for GuardedResolver {
             Ok(policy.check_resolved(addrs, &host)?.into_iter())
         }
         .boxed()
+    }
+}
+
+/// Lets a `reqwest` 0.12 client resolve through the guard.
+impl reqwest_12::dns::Resolve for GuardedResolver {
+    fn resolve(&self, name: reqwest_12::dns::Name) -> reqwest_12::dns::Resolving {
+        let mut resolver = self.clone();
+        let name = name.as_str().parse::<Name>();
+
+        Box::pin(async move {
+            let addrs = resolver.call(name?).await?;
+            Ok(Box::new(addrs) as reqwest_12::dns::Addrs)
+        })
     }
 }
 
@@ -942,6 +958,37 @@ mod tests {
 
         assert!(resolver.call(name("private.test")).await.is_ok());
         assert!(resolver.call(name("loopback.test")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn reqwest_resolver_rejects_internal_only_name() {
+        let resolver = GuardedResolver::new(GuardMode::Enforce);
+
+        let error = reqwest_12::dns::Resolve::resolve(&resolver, "localhost".parse().unwrap())
+            .await
+            .err()
+            .expect("localhost resolves only to loopback and must be rejected");
+
+        let blocked = error
+            .downcast_ref::<BlockedAddressError>()
+            .expect("the resolver returns the policy error itself");
+        assert_eq!(blocked.host(), "localhost");
+    }
+
+    #[tokio::test]
+    async fn disabled_reqwest_resolver_permits_internal_name() {
+        let resolver = GuardedResolver::new(GuardMode::Off);
+
+        let addrs = reqwest_12::dns::Resolve::resolve(&resolver, "localhost".parse().unwrap())
+            .await
+            .unwrap_or_else(|error| panic!("guard is disabled, so loopback must resolve: {error}"));
+
+        assert!(addrs.count() > 0);
+    }
+
+    #[test]
+    fn default_mode_enforces() {
+        assert_eq!(GuardMode::default(), GuardMode::Enforce);
     }
 
     #[tokio::test]

@@ -36,6 +36,7 @@ fn default_config(encoding: EncodingConfigWithFraming) -> AzureBlobSinkConfig {
         acknowledgements: Default::default(),
         file_consolidation_config: Default::default(),
         tags: Default::default(),
+        allow_internal_destinations: false,
     }
 }
 

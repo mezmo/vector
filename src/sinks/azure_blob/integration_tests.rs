@@ -29,6 +29,7 @@ use crate::{
         VectorSink, azure_common,
         util::{Compression, TowerRequestConfig},
     },
+    ssrf::GuardMode,
     test_util::{
         components::{SINK_TAGS, assert_sink_compliance},
         random_events_with_stream, random_lines, random_lines_with_stream, random_string,
@@ -41,6 +42,7 @@ async fn azure_blob_healthcheck_passed() {
     let client = azure_common::config::build_client(
         config.connection_string.clone().into(),
         config.container_name.clone(),
+        GuardMode::Off,
         &crate::config::ProxyConfig::default(),
     )
     .expect("Failed to create client");
@@ -65,6 +67,7 @@ async fn azure_blob_healthcheck_unknown_container() {
     let client = azure_common::config::build_client(
         config.connection_string.clone().into(),
         config.container_name.clone(),
+        GuardMode::Off,
         &crate::config::ProxyConfig::default(),
     )
     .expect("Failed to create client");
@@ -252,6 +255,8 @@ impl AzureBlobSinkConfig {
             acknowledgements: Default::default(),
             file_consolidation_config: Default::default(),
             tags: Default::default(),
+            // Azurite runs on a private docker address.
+            allow_internal_destinations: true,
         };
 
         config.ensure_container().await;
@@ -263,11 +268,12 @@ impl AzureBlobSinkConfig {
         let client = azure_common::config::build_client(
             self.connection_string.clone().into(),
             self.container_name.clone(),
+            GuardMode::Off,
             &crate::config::ProxyConfig::default(),
         )
         .expect("Failed to create client");
 
-        self.build_processor(Some(client), SinkContext::default())
+        self.build_processor(Some(client), SinkContext::default(), GuardMode::Off)
             .expect("Failed to create sink")
     }
 
@@ -282,6 +288,7 @@ impl AzureBlobSinkConfig {
         let client = azure_common::config::build_client(
             self.connection_string.clone().into(),
             self.container_name.clone(),
+            GuardMode::Off,
             &crate::config::ProxyConfig::default(),
         )
         .unwrap();
@@ -308,6 +315,7 @@ impl AzureBlobSinkConfig {
         azure_common::config::build_client(
             self.connection_string.clone().into(),
             self.container_name.clone(),
+            GuardMode::Off,
             &crate::config::ProxyConfig::default(),
         )
         .unwrap()
@@ -369,6 +377,7 @@ impl AzureBlobSinkConfig {
         let client = azure_common::config::build_client(
             self.connection_string.clone().into(),
             self.container_name.clone(),
+            GuardMode::Off,
             &crate::config::ProxyConfig::default(),
         )
         .unwrap();
@@ -430,6 +439,7 @@ impl AzureBlobSinkConfig {
         let client = azure_common::config::build_client(
             self.connection_string.clone().into(),
             self.container_name.clone(),
+            GuardMode::Off,
             &crate::config::ProxyConfig::default(),
         )
         .unwrap();
