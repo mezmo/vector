@@ -36,8 +36,10 @@ use crate::{
 /// instead of hanging it.
 pub const RUN_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A loopback HTTP server that counts accepted connections and records each request
-/// line.
+const OK_REPLY: &str = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+/// A loopback HTTP server that counts accepted connections, records each request line and
+/// answers every request with the same reply.
 #[derive(Debug)]
 pub struct CountingServer {
     accepted: Arc<AtomicUsize>,
@@ -51,6 +53,21 @@ impl CountingServer {
     }
 
     pub async fn bind(addr: &str) -> io::Result<Self> {
+        Self::bind_replying(addr, Arc::from(OK_REPLY)).await
+    }
+
+    /// A server on `127.0.0.1` that redirects every request to `location`.
+    pub async fn redirecting(location: &str) -> Self {
+        let reply = format!(
+            "HTTP/1.1 302 Found\r\nlocation: {location}\r\n\
+             content-length: 0\r\nconnection: close\r\n\r\n"
+        );
+        Self::bind_replying("127.0.0.1:0", Arc::from(reply))
+            .await
+            .unwrap()
+    }
+
+    async fn bind_replying(addr: &str, reply: Arc<str>) -> io::Result<Self> {
         let listener = TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
         let accepted = Arc::new(AtomicUsize::new(0));
@@ -60,7 +77,7 @@ impl CountingServer {
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 counter.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(answer(Arc::clone(&lines), stream));
+                tokio::spawn(answer(Arc::clone(&lines), Arc::clone(&reply), stream));
             }
         });
 
@@ -88,9 +105,9 @@ impl CountingServer {
     }
 }
 
-/// Reads one request and answers it with a 200. The connection is closed afterwards, so a
+/// Reads one request and answers it with `reply`. The connection is closed afterwards, so a
 /// client can never reuse it and skip the dial.
-async fn answer(lines: Arc<Mutex<Vec<String>>>, stream: TcpStream) {
+async fn answer(lines: Arc<Mutex<Vec<String>>>, reply: Arc<str>, stream: TcpStream) {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
@@ -117,10 +134,7 @@ async fn answer(lines: Arc<Mutex<Vec<String>>>, stream: TcpStream) {
     if reader.read_exact(&mut body).await.is_err() {
         return;
     }
-    let _ = reader
-        .into_inner()
-        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-        .await;
+    let _ = reader.into_inner().write_all(reply.as_bytes()).await;
 }
 
 /// A `CONNECT` proxy on loopback that tunnels each connection to the requested target.

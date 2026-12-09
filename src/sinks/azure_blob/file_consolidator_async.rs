@@ -1,5 +1,8 @@
+use crate::config::ProxyConfig;
 use crate::sinks::azure_blob::file_consolidation_processor::FileConsolidationProcessor;
+use crate::ssrf::GuardMode;
 use tokio::task::JoinHandle;
+use tracing::Instrument;
 use vector_lib::configurable::configurable_component;
 use vector_lib::sensitive_string::SensitiveString;
 
@@ -51,7 +54,9 @@ pub struct FileConsolidatorAsync {
     connection_string: Option<SensitiveString>,
     container_name: String,
     file_consolidation_config: FileConsolidationConfig,
+    guard_mode: GuardMode,
     join_handle: Option<JoinHandle<()>>,
+    proxy: ProxyConfig,
 }
 
 impl AsRef<FileConsolidatorAsync> for FileConsolidatorAsync {
@@ -65,12 +70,16 @@ impl FileConsolidatorAsync {
         connection_string: Option<SensitiveString>,
         container_name: String,
         file_consolidation_config: FileConsolidationConfig,
+        guard_mode: GuardMode,
+        proxy: ProxyConfig,
     ) -> FileConsolidatorAsync {
         FileConsolidatorAsync {
             connection_string,
             container_name,
             file_consolidation_config,
+            guard_mode,
             join_handle: None,
+            proxy,
         }
     }
 
@@ -110,13 +119,13 @@ impl FileConsolidatorAsync {
             Box::new(self.file_consolidation_config.requested_size_bytes);
         let box_output_format = Box::new(self.file_consolidation_config.output_format.clone());
 
-        // The new azure_storage_blob client builder takes a proxy config. File consolidation
-        // runs as a background task without a SinkContext, so use the default (no-proxy) config,
-        // preserving the pre-SDK-migration behavior where consolidation did not use a proxy.
+        // Consolidation talks to the same storage account as delivery, so it goes through
+        // the sink's proxy.
         let build_client = crate::sinks::azure_common::config::build_client(
             box_connection_string.inner().to_string(),
             *box_container_name.clone(),
-            &crate::config::ProxyConfig::default(),
+            self.guard_mode,
+            &self.proxy,
         );
 
         // double check that we were able to build the client
@@ -131,7 +140,7 @@ impl FileConsolidatorAsync {
         }
 
         let client = build_client.unwrap();
-        let spawned = tokio::spawn(async move {
+        let consolidation = async move {
             loop {
                 let start_time = tokio::time::Instant::now();
 
@@ -174,7 +183,10 @@ impl FileConsolidatorAsync {
                     tokio::time::sleep(tokio::time::Duration::from_millis(diff)).await;
                 }
             }
-        });
+        };
+        // The task runs in the sink's span, so its logs and guard counters carry the
+        // component's tags.
+        let spawned = tokio::spawn(consolidation.in_current_span());
 
         self.join_handle = Some(spawned);
         true

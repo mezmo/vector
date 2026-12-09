@@ -9,6 +9,8 @@ pub mod file_consolidator_async;
 pub mod integration_tests;
 mod integration_tests_mezmo;
 #[cfg(test)]
+mod ssrf_tests;
+#[cfg(test)]
 mod test;
 
 pub use self::config::AzureBlobSinkConfig;

@@ -15,7 +15,10 @@ use crate::mezmo::user_trace::MezmoLoggingService;
 use crate::{
     Result,
     codecs::{Encoder, EncodingConfigWithFraming, SinkType, Transformer},
-    config::{AcknowledgementsConfig, DataType, GenerateConfig, Input, SinkConfig, SinkContext},
+    config::{
+        AcknowledgementsConfig, DataType, GenerateConfig, Input, ProxyConfig, SinkConfig,
+        SinkContext,
+    },
     sinks::{
         Healthcheck, VectorSink,
         azure_common::{
@@ -26,6 +29,7 @@ use crate::{
             TowerRequestConfig, partitioner::KeyPartitioner, service::TowerRequestConfigDefaults,
         },
     },
+    ssrf::{self, GuardMode},
     template::Template,
 };
 use mezmo::{user_log_error, user_trace::MezmoUserLog};
@@ -159,6 +163,14 @@ pub struct AzureBlobSinkConfig {
     #[configurable(metadata(docs::additional_props_description = "A blob index tag."))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<BTreeMap<String, String>>,
+
+    /// Whether the sink may connect to loopback, private, link-local and reserved addresses.
+    ///
+    /// Set only by the platform for its own internal sinks. It is never exposed in
+    /// tenant-facing configuration.
+    #[configurable(metadata(docs::hidden))]
+    #[serde(default, skip_serializing_if = "crate::serde::is_default")]
+    pub allow_internal_destinations: bool,
 }
 
 pub fn default_blob_prefix() -> Template {
@@ -180,6 +192,7 @@ impl GenerateConfig for AzureBlobSinkConfig {
             acknowledgements: Default::default(),
             file_consolidation_config: Default::default(),
             tags: Default::default(),
+            allow_internal_destinations: false,
         })
         .unwrap()
     }
@@ -189,9 +202,15 @@ impl GenerateConfig for AzureBlobSinkConfig {
 #[typetag::serde(name = "azure_blob")]
 impl SinkConfig for AzureBlobSinkConfig {
     async fn build(&self, cx: SinkContext) -> Result<(VectorSink, Healthcheck)> {
+        let guard_mode = if self.allow_internal_destinations {
+            GuardMode::Off
+        } else {
+            ssrf::user_sink_guard_mode_from_env()
+        };
         let client = azure_common::config::build_client(
             self.connection_string.clone().into(),
             self.container_name.clone(),
+            guard_mode,
             cx.proxy(),
         )
         .map_err(|err| {
@@ -204,7 +223,7 @@ impl SinkConfig for AzureBlobSinkConfig {
             client.clone(),
             cx.clone(),
         )?;
-        let sink = self.build_processor(client, cx)?;
+        let sink = self.build_processor(client, cx, guard_mode)?;
         Ok((sink, healthcheck))
     }
 
@@ -226,7 +245,9 @@ impl AzureBlobSinkConfig {
         &self,
         client: Option<Arc<BlobContainerClient>>,
         cx: SinkContext,
+        guard_mode: GuardMode,
     ) -> crate::Result<VectorSink> {
+        let proxy = cx.proxy().clone();
         let request_limits = self.request.into_settings();
         let service = ServiceBuilder::new()
             .settings(request_limits, AzureBlobRetryLogic)
@@ -262,7 +283,7 @@ impl AzureBlobSinkConfig {
         };
 
         // MEZMO: added new file consolidation process for azure blobs
-        let consolidation_process = self.build_consolidation_process();
+        let consolidation_process = self.build_consolidation_process(guard_mode, proxy);
 
         let sink = AzureBlobSink::new(
             service,
@@ -280,7 +301,11 @@ impl AzureBlobSinkConfig {
     }
 
     // MEZMO: added process to define setup for azure-blob-sink file consolidation
-    fn build_consolidation_process(&self) -> Option<FileConsolidatorAsync> {
+    fn build_consolidation_process(
+        &self,
+        guard_mode: GuardMode,
+        proxy: ProxyConfig,
+    ) -> Option<FileConsolidatorAsync> {
         // we can perform consolidation assuming that the process itself is requested via the configuration
         // we only want to handle this process on the primary instance of the statefulset
         // so we don't have to worry about contention between instances of sinks
@@ -305,6 +330,8 @@ impl AzureBlobSinkConfig {
             Some(self.connection_string.clone()),
             self.container_name.clone(),
             self.file_consolidation_config.clone(),
+            guard_mode,
+            proxy,
         );
         Some(consolidator)
     }

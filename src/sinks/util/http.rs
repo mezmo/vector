@@ -76,6 +76,7 @@ use crate::{
     internal_events::{EndpointBytesSent, SinkRequestBuildError},
     mezmo::user_trace::MezmoHttpBatchLoggingService,
     sinks::prelude::*,
+    ssrf::BlockedAddressError,
     template::Template,
 };
 
@@ -988,7 +989,10 @@ impl UserLoggingError for crate::Error {
     fn log_msg(&self) -> Option<Value> {
         let msg = match self.downcast_ref::<HttpError>() {
             Some(err) => Value::from(format!("{err}")),
-            None => Value::from("Request failed".to_string()),
+            None => match BlockedAddressError::find_in(&**self) {
+                Some(blocked) => Value::from(blocked.to_string()),
+                None => Value::from("Request failed".to_string()),
+            },
         };
         Some(msg)
     }
@@ -1007,8 +1011,32 @@ mod test {
     use super::*;
     use crate::{
         config::ProxyConfig,
+        ssrf::{GuardMode, GuardedResolver},
         test_util::{addr::next_addr, ssrf::call_request_error},
     };
+
+    #[test]
+    fn plain_error_logs_request_failed() {
+        let error: crate::Error = "boom".into();
+
+        assert_eq!(error.log_msg(), Some(Value::from("Request failed")));
+    }
+
+    #[test]
+    fn error_wrapping_blocked_address_logs_the_blocked_host() {
+        let blocked = GuardedResolver::new(GuardMode::Enforce)
+            .policy()
+            .check_literal("127.0.0.1")
+            .unwrap_err();
+        let error: crate::Error = Box::new(std::io::Error::other(blocked));
+
+        assert_eq!(
+            error.log_msg(),
+            Some(Value::from(
+                "Blocked request to restricted address: 127.0.0.1"
+            ))
+        );
+    }
 
     #[test]
     fn util_http_retry_logic() {

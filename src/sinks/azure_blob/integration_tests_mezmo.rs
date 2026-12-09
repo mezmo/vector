@@ -24,6 +24,8 @@ use crate::mezmo::reshape_log_event_by_message;
 
 use super::file_consolidation_processor::{FileConsolidationProcessor, get_files_to_consolidate};
 use super::file_consolidator_async::{FileConsolidationConfig, FileConsolidatorAsync};
+use crate::config::ProxyConfig;
+use crate::ssrf::GuardMode;
 
 #[assay(
     env = [
@@ -146,6 +148,8 @@ async fn azure_file_consolidator_enabled_run() {
             base_path: "".to_owned(),
             output_format: "ndjson".to_owned(),
         },
+        GuardMode::Off,
+        ProxyConfig::default(),
     );
 
     let started = fc.start();

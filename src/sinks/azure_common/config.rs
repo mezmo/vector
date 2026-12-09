@@ -22,10 +22,12 @@ use vector_lib::{
 };
 use vrl::value::Value;
 
+use super::guard::{self, GuardedTransport, ProxyHosts};
 use crate::{
-    config::SinkContext,
+    config::{ProxyConfig, SinkContext},
     event::{EventFinalizers, EventStatus, Finalizable},
     sinks::{Healthcheck, util::retries::RetryLogic},
+    ssrf::{self, BlockedAddressError, GuardMode, GuardedResolver},
 };
 
 #[derive(Debug, Clone)]
@@ -145,11 +147,18 @@ pub fn build_healthcheck(
                             user_log_error!(cx.mezmo_ctx, Value::from(format!("{res}")));
                             res as _
                         }
-                        None => {
-                            let msg = "unknown status code";
-                            user_log_error!(cx.mezmo_ctx, Value::from(msg));
-                            msg.into()
-                        }
+                        None => match BlockedAddressError::find_in(&error) {
+                            Some(blocked) => {
+                                let msg = blocked.to_string();
+                                user_log_error!(cx.mezmo_ctx, Value::from(msg.clone()));
+                                msg.into()
+                            }
+                            None => {
+                                let msg = "unknown status code";
+                                user_log_error!(cx.mezmo_ctx, Value::from(msg));
+                                msg.into()
+                            }
+                        },
                     })
                 }
             },
@@ -160,10 +169,28 @@ pub fn build_healthcheck(
     Ok(healthcheck.boxed())
 }
 
+/// Builds a client whose guard runs in `guard_mode`, or [`GuardMode::Off`] on a
+/// local-deploy agent. See [`ssrf::process_mode`].
 pub fn build_client(
     connection_string: String,
     container_name: String,
-    proxy: &crate::config::ProxyConfig,
+    guard_mode: GuardMode,
+    proxy: &ProxyConfig,
+) -> crate::Result<Arc<BlobContainerClient>> {
+    build_client_with_resolver(
+        connection_string,
+        container_name,
+        proxy,
+        GuardedResolver::new(ssrf::process_mode(guard_mode)),
+    )
+}
+
+/// Builds a client on `resolver`, whose mode is used as given.
+pub(crate) fn build_client_with_resolver(
+    connection_string: String,
+    container_name: String,
+    proxy: &ProxyConfig,
+    resolver: GuardedResolver,
 ) -> crate::Result<Arc<BlobContainerClient>> {
     // Parse connection string without legacy SDK
     let parsed = ParsedConnectionString::parse(&connection_string)
@@ -203,8 +230,22 @@ pub fn build_client(
         }
     }
 
+    let policy = resolver.policy().clone();
     // Use reqwest v0.12 since Azure SDK only implements HttpClient for reqwest::Client v0.12
     let mut reqwest_builder = reqwest_12::ClientBuilder::new();
+    if policy.mode() != GuardMode::Off {
+        // The transport checks only the proxies in `proxy`, so a guarded client never
+        // auto-detects a system proxy.
+        reqwest_builder = reqwest_builder.no_proxy();
+    }
+    // Blob Storage does not redirect in normal operation, and a redirect could reach an
+    // internal target or switch scheme, and with it the proxy. Enforce returns the 3xx
+    // instead, which the SDK does not retry.
+    reqwest_builder = match policy.mode() {
+        GuardMode::Enforce => reqwest_builder.redirect(reqwest_12::redirect::Policy::none()),
+        GuardMode::Shadow => reqwest_builder.redirect(guard::shadow_redirect_policy()),
+        GuardMode::Off => reqwest_builder,
+    };
     let bypass_proxy = {
         let host = url.host_str().unwrap_or("");
         let port = url.port();
@@ -213,9 +254,10 @@ pub fn build_client(
                 .map(|p| proxy.no_proxy.matches(&format!("{}:{}", host, p)))
                 .unwrap_or(false)
     };
-    if bypass_proxy || !proxy.enabled {
+    let proxy_hosts = if bypass_proxy || !proxy.enabled {
         // Ensure no proxy (and disable any potential system proxy auto-detection)
         reqwest_builder = reqwest_builder.no_proxy();
+        ProxyHosts::default()
     } else {
         if let Some(http) = &proxy.http {
             let p = reqwest_12::Proxy::http(http)
@@ -229,11 +271,14 @@ pub fn build_client(
             // If credentials are embedded in the proxy URL, reqwest will handle them.
             reqwest_builder = reqwest_builder.proxy(p);
         }
-    }
-    options.client_options.transport = Some(azure_core::http::Transport::new(std::sync::Arc::new(
-        reqwest_builder
-            .build()
-            .map_err(|e| format!("Failed to build reqwest client: {e}"))?,
+        ProxyHosts::from(proxy)
+    };
+    let client = reqwest_builder
+        .dns_resolver(Arc::new(resolver))
+        .build()
+        .map_err(|e| format!("Failed to build reqwest client: {e}"))?;
+    options.client_options.transport = Some(azure_core::http::Transport::new(Arc::new(
+        GuardedTransport::new(client, policy, proxy_hosts),
     )));
     let client =
         BlobContainerClient::from_url(url, None, Some(options)).map_err(|e| format!("{e}"))?;
