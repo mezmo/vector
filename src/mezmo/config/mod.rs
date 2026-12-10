@@ -549,9 +549,12 @@ async fn validate_vrl_transforms(config_builder: &ConfigBuilder) -> Result<(), V
             let merged_definition = Definition::default_legacy_namespace();
 
             let transform = &transform.inner;
-            // Handling only remaps currently, but could be extended in the future
+            let mezmo_ctx = MezmoContext::try_from(key.clone().into_id()).ok();
+            let mut error = None;
+
+            // Remaps are built in full. Other transforms are not built here (some open
+            // persistence), so only the VRL of their conditions is compiled.
             if transform.get_component_name() == "remap" {
-                let mezmo_ctx = MezmoContext::try_from(key.clone().into_id()).ok();
                 let context = TransformContext {
                     key: Some(key.clone()),
                     globals: config.global.clone(),
@@ -563,27 +566,36 @@ async fn validate_vrl_transforms(config_builder: &ConfigBuilder) -> Result<(), V
                     schema: config.schema,
                     extra_context: crate::extra_context::ExtraContext::default(),
                 };
-                // Compile the VRL snippet in the transform
                 trace!("Compiling and validating VRL for transform {key}");
-                if let Err(error) = transform.build(&context).await
-                    && let Some(ctx) = &mezmo_ctx
-                {
-                    match &ctx.pipeline_id {
-                        Some(mezmo::ContextIdentifier::Value { id: _ }) => {
-                            mezmo::user_log_error!(
-                                mezmo_ctx,
-                                "Error loading existing transform component. Please contact support"
-                            );
-                            failures
-                                .push(format!("Error validating VRL in transform {key}: {error}"));
-                        }
-                        Some(mezmo::ContextIdentifier::Shared) => {
-                            // This shouldn't happen...
-                            failures.push(format!("Invalid VRL found in shared component {key}"));
-                        }
-                        None => {
-                            // Ignore config validation for non-pipeline components (analysis)
-                        }
+                error = transform.build(&context).await.err();
+            }
+            for condition in transform.conditions() {
+                if error.is_some() {
+                    break;
+                }
+                trace!("Compiling and validating a condition for transform {key}");
+                error = condition
+                    .build(&enrichment_tables, &Default::default(), mezmo_ctx.clone())
+                    .err();
+            }
+
+            if let Some(error) = error
+                && let Some(ctx) = &mezmo_ctx
+            {
+                match &ctx.pipeline_id {
+                    Some(mezmo::ContextIdentifier::Value { id: _ }) => {
+                        mezmo::user_log_error!(
+                            mezmo_ctx,
+                            "Error loading existing transform component. Please contact support"
+                        );
+                        failures.push(format!("Error validating VRL in transform {key}: {error}"));
+                    }
+                    Some(mezmo::ContextIdentifier::Shared) => {
+                        // This shouldn't happen...
+                        failures.push(format!("Invalid VRL found in shared component {key}"));
+                    }
+                    None => {
+                        // Ignore config validation for non-pipeline components (analysis)
                     }
                 }
             }
@@ -1194,6 +1206,169 @@ mod tests {
         ); // Not loaded
         let result = validate_config(config_builder.unwrap()).await;
         assert!(result.is_ok(), "expected the invalid VRL to be excluded");
+    }
+
+    #[tokio::test]
+    async fn build_all_should_handle_invalid_condition_vrl_when_validating() {
+        let mut service = MockConfigService::new();
+        service
+            .expect_get_pipelines_by_partition()
+            .returning(|| Ok((vec![S!("pipeline1")], S!("data_dir = \"/data/vector\""))));
+        service.expect_get_new_revisions().returning(|_| {
+            Ok(HashMap::from([(
+                S!("pipeline1"),
+                Revision {
+                    id: S!("revision1"),
+                    toml_version: 1,
+                    config: S!(r#"
+                    [sources.in]
+                    type="stdin"
+
+                    [transforms."v1:filter:transform:component1:pipeline1:account1"]
+                    inputs=["in"]
+                    type="filter"
+                    condition='invalid("abc") == true'
+                    "#),
+                },
+            )]))
+        });
+        let mut b = MezmoConfigBuilder {
+            service: Box::new(service),
+            cache: HashMap::new(),
+            pipelines: None,
+            common_config: None,
+            validate_vrl: true,
+        };
+        let config_builder = b.build_all().await.expect("to build successfully");
+        assert!(
+            !b.cache.contains_key("pipeline1"),
+            "pipeline should NOT be in the cache"
+        );
+        let result = validate_config(config_builder).await;
+        assert!(
+            result.is_ok(),
+            "expected the invalid condition to be excluded"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_incrementally_should_load_valid_pipelines_beside_an_invalid_condition() {
+        let mut service = MockConfigService::new();
+        service.expect_get_pipelines_by_partition().returning(|| {
+            Ok((
+                vec![S!("pipeline1"), S!("pipeline2")],
+                S!("data_dir = \"/data/vector\""),
+            ))
+        });
+        service.expect_get_new_revisions().returning(|_| {
+            Ok(HashMap::from([
+                (
+                    S!("pipeline1"),
+                    Revision {
+                        id: S!("revision1"),
+                        toml_version: 1,
+                        config: S!(r#"
+                        [sources."v1:stdin:source:component1:pipeline1:account1"]
+                        type="stdin"
+
+                        [transforms."v1:filter:transform:component2:pipeline1:account1"]
+                        inputs=["v1:stdin:source:component1:pipeline1:account1"]
+                        type="filter"
+                        condition='.message == "keep"'
+                        "#),
+                    },
+                ),
+                (
+                    S!("pipeline2"),
+                    Revision {
+                        id: S!("revision2"),
+                        toml_version: 1,
+                        config: S!(r#"
+                        [sources."v1:stdin:source:component1:pipeline2:account1"]
+                        type="stdin"
+
+                        [transforms."v1:route:transform:component2:pipeline2:account1"]
+                        inputs=["v1:stdin:source:component1:pipeline2:account1"]
+                        type="route"
+                        route.bad='invalid("abc") == true'
+                        "#),
+                    },
+                ),
+            ]))
+        });
+        let mut b = MezmoConfigBuilder {
+            service: Box::new(service),
+            cache: HashMap::new(),
+            pipelines: None,
+            common_config: None,
+            validate_vrl: true,
+        };
+        let (config_builder, loaded) = b
+            .build_incrementally()
+            .await
+            .expect("to build successfully");
+        assert!(
+            loaded
+                .iter()
+                .any(|(pipeline, _, _)| { pipeline == "pipeline1" }),
+            "the valid pipeline should be loaded"
+        );
+        assert!(
+            !loaded
+                .iter()
+                .any(|(pipeline, _, _)| { pipeline == "pipeline2" }),
+            "the pipeline with the invalid condition should NOT be loaded"
+        );
+        let result = validate_config(config_builder.unwrap()).await;
+        assert!(
+            result.is_ok(),
+            "expected the invalid condition to be excluded"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_incrementally_should_load_a_condition_reading_state_variables() {
+        let mut service = MockConfigService::new();
+        service
+            .expect_get_pipelines_by_partition()
+            .returning(|| Ok((vec![S!("pipeline1")], S!("data_dir = \"/data/vector\""))));
+        service.expect_get_new_revisions().returning(|_| {
+            Ok(HashMap::from([(
+                S!("pipeline1"),
+                Revision {
+                    id: S!("revision1"),
+                    toml_version: 1,
+                    config: S!(r#"
+                    [sources."v1:stdin:source:component1:pipeline1:account1"]
+                    type="stdin"
+
+                    [transforms."v1:filter:transform:component2:pipeline1:account1"]
+                    inputs=["v1:stdin:source:component1:pipeline1:account1"]
+                    type="filter"
+                    condition='!is_null(get_pipeline_state_variable("analysis_id"))'
+                    "#),
+                },
+            )]))
+        });
+        let mut b = MezmoConfigBuilder {
+            service: Box::new(service),
+            cache: HashMap::new(),
+            pipelines: None,
+            common_config: None,
+            validate_vrl: true,
+        };
+        let (_, loaded) = b
+            .build_incrementally()
+            .await
+            .expect("to build successfully");
+        // Validation runs without the real enrichment tables. State variables are
+        // read at runtime, so the condition must still compile and load.
+        assert!(
+            loaded
+                .iter()
+                .any(|(pipeline, _, _)| { pipeline == "pipeline1" }),
+            "the pipeline should be loaded"
+        );
     }
 
     #[tokio::test]

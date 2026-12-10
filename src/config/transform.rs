@@ -23,7 +23,7 @@ use vector_lib::{
 use vector_vrl_metrics::MetricsStorage;
 
 use super::{ComponentKey, OutputId, dot_graph::GraphConfig, schema::Options as SchemaOptions};
-use crate::extra_context::ExtraContext;
+use crate::{conditions::AnyCondition, extra_context::ExtraContext};
 
 pub type BoxedTransform = Box<dyn TransformConfig>;
 
@@ -261,6 +261,12 @@ pub trait TransformConfig: DynClone + NamedComponent + core::fmt::Debug + Send +
 
     /// Gets the files to watch to trigger reload
     fn files_to_watch(&self) -> Vec<&PathBuf> {
+        Vec::new()
+    }
+
+    /// Gets the conditions this transform evaluates, so their VRL can be validated
+    /// without building the transform.
+    fn conditions(&self) -> Vec<&AnyCondition> {
         Vec::new()
     }
 }
