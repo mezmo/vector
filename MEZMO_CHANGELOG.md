@@ -1,5 +1,13 @@
 ## Changelog
 
+## [10.1.9](https://github.com/mezmo/vector/compare/v10.1.8...v10.1.9) (2026-12-10)
+
+
+### Bug Fixes
+
+* **mezmo**: validate condition VRL per pipeline [c22201d](https://github.com/mezmo/vector/commit/c22201d1681d801a85b3bd4ed723d248a1bcca9e) - Darin Spivey [LOG-25784](https://logdna.atlassian.net/browse/LOG-25784) [VM-2048](https://logdna.atlassian.net/browse/VM-2048)
+* **vrl**: apply the function deny-list to every compile path [143786d](https://github.com/mezmo/vector/commit/143786db820f5d1ef5a346dfadf9837b626846b2) - Darin Spivey [LOG-25784](https://logdna.atlassian.net/browse/LOG-25784) [VM-2048](https://logdna.atlassian.net/browse/VM-2048)
+
 ## [10.1.8](https://github.com/mezmo/vector/compare/v10.1.7...v10.1.8) (2026-12-10)
 
 
