@@ -1067,3 +1067,20 @@ async fn numeric_exceeds_type_sizes() {
 
     assert_eq!(sent_events, 2);
 }
+
+#[test]
+fn conditions_include_the_flush_condition_under_both_type_names() {
+    for type_name in ["mezmo_aggregate_v2", "sliding_aggregate"] {
+        let config = format!(
+            r#"
+            type = "{type_name}"
+            window_duration_ms = 5
+            event_id_fields = [".id"]
+            source = ". = .accum"
+            flush_condition = ".value > 10"
+        "#
+        );
+        let config: crate::config::BoxedTransform = toml::from_str(&config).unwrap();
+        assert_eq!(config.conditions().len(), 1, "{type_name}");
+    }
+}

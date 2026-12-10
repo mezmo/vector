@@ -52,6 +52,10 @@ impl TransformConfig for FilterConfig {
         Input::all()
     }
 
+    fn conditions(&self) -> Vec<&AnyCondition> {
+        vec![&self.condition]
+    }
+
     fn outputs(
         &self,
         _: &TransformContext,

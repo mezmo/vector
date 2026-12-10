@@ -181,6 +181,10 @@ impl TransformConfig for MezmoThrottleDistributedConfig {
         Input::log()
     }
 
+    fn conditions(&self) -> Vec<&AnyCondition> {
+        self.exclude.iter().collect()
+    }
+
     fn outputs(
         &self,
         _: &TransformContext,

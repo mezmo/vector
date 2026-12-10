@@ -133,6 +133,10 @@ impl TransformConfig for TraceTailSampleConfig {
         Input::log()
     }
 
+    fn conditions(&self) -> Vec<&AnyCondition> {
+        self.conditionals.iter().map(|c| &c.condition).collect()
+    }
+
     fn outputs(&self, _: &TransformContext, _: &[(OutputId, Definition)]) -> Vec<TransformOutput> {
         vec![TransformOutput::new(DataType::Log, HashMap::new())]
     }

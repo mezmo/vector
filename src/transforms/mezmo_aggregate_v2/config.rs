@@ -41,6 +41,10 @@ impl TransformConfig for SlidingAggregateConfig {
         self.0.input()
     }
 
+    fn conditions(&self) -> Vec<&AnyCondition> {
+        self.0.conditions()
+    }
+
     fn outputs(
         &self,
         context: &TransformContext,
@@ -239,6 +243,10 @@ impl TransformConfig for MezmoAggregateV2Config {
 
     fn input(&self) -> Input {
         Input::log()
+    }
+
+    fn conditions(&self) -> Vec<&AnyCondition> {
+        self.flush_condition.iter().collect()
     }
 
     fn outputs(

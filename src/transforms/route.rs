@@ -134,6 +134,10 @@ impl TransformConfig for RouteConfig {
         Input::all()
     }
 
+    fn conditions(&self) -> Vec<&AnyCondition> {
+        self.route.values().collect()
+    }
+
     fn validate(&self, _: &schema::Definition) -> Result<(), Vec<String>> {
         if self.route.contains_key(UNMATCHED_ROUTE) {
             Err(vec![format!(

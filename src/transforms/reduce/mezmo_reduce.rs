@@ -213,6 +213,10 @@ impl TransformConfig for MezmoReduceConfig {
         Input::log()
     }
 
+    fn conditions(&self) -> Vec<&AnyCondition> {
+        self.ends_when.iter().chain(&self.starts_when).collect()
+    }
+
     fn outputs(&self, _: &TransformContext, _: &[(OutputId, Definition)]) -> Vec<TransformOutput> {
         vec![TransformOutput::new(DataType::Log, HashMap::new())]
     }
