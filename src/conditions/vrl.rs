@@ -274,4 +274,26 @@ mod test {
             }
         }
     }
+
+    #[test]
+    fn disabled_vrl_functions_do_not_compile() {
+        for name in vector_vrl_functions::DISABLED_VRL_FUNCTIONS {
+            let config = VrlConfig {
+                source: format!("{name}() == null"),
+                runtime: Default::default(),
+            };
+
+            // "undefined function", not just any error: an argument error would
+            // mean the function is still in the set.
+            let err = config
+                .build(&Default::default(), &Default::default(), None)
+                .map(|_| ())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("call to undefined function"),
+                "{name} still compiles in a condition: {err}"
+            );
+        }
+    }
 }
