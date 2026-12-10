@@ -148,9 +148,7 @@ impl HttpServerAuthConfig {
             HttpServerAuthConfig::Custom { source } => {
                 // vector_vrl_functions::all() now provides the full base set (stdlib,
                 // enrichment, secrets, etc.).
-                let mut functions = vector_vrl_functions::all();
-                // VM-673: strip SSRF-capable functions.
-                mezmo::functions::remove_disabled(&mut functions);
+                let functions = vector_vrl_functions::all();
 
                 let state = TypeState::default();
 

@@ -238,8 +238,6 @@ impl RemapConfig {
         // functions on top.
         let mut functions = vector_vrl_functions::all();
         functions.append(&mut mezmo_vrl_functions::vrl_functions());
-        // VM-673: strip SSRF-capable functions from the set.
-        mezmo_vrl_functions::remove_disabled(&mut functions);
 
         let state = TypeState {
             local: Default::default(),
@@ -768,7 +766,7 @@ mod tests {
 
     #[test]
     fn disabled_vrl_functions_do_not_compile() {
-        for name in mezmo_vrl_functions::DISABLED_VRL_FUNCTIONS {
+        for name in vector_vrl_functions::DISABLED_VRL_FUNCTIONS {
             let config = RemapConfig {
                 source: Some(format!(".x = {name}()")),
                 ..Default::default()

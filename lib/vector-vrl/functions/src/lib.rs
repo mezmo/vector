@@ -35,11 +35,29 @@ pub fn secret_functions() -> Vec<Box<dyn Function>> {
     ]
 }
 
-/// Returns all VRL functions available in Vector.
+/// VRL stdlib functions left out of [`all`]. They reach the network, or expose the
+/// worker's environment, host, or local files.
+pub const DISABLED_VRL_FUNCTIONS: &[&str] = &[
+    "dns_lookup",
+    "encode_proto",
+    "get_env_var",
+    "get_hostname",
+    "http_request",
+    "parse_proto",
+    "reverse_dns",
+    "validate_json_schema",
+];
+
+/// Returns all VRL functions available in Vector, without [`DISABLED_VRL_FUNCTIONS`].
+///
+/// Every VRL compile site builds its function set from this, so the disabled
+/// functions stay out of all of them.
 #[allow(clippy::disallowed_methods)]
 pub fn all() -> Vec<Box<dyn Function>> {
-    let functions = iter_all_without_vrl_stdlib().chain(vrl::stdlib::all());
-    functions.collect()
+    iter_all_without_vrl_stdlib()
+        .chain(vrl::stdlib::all())
+        .filter(|f| !DISABLED_VRL_FUNCTIONS.contains(&f.identifier()))
+        .collect()
 }
 
 /// Returns all VRL functions available only in Vector.
@@ -60,4 +78,30 @@ fn iter_all_without_vrl_stdlib() -> impl Iterator<Item = Box<dyn Function>> {
     let functions = functions.chain(vector_vrl_metrics::all());
 
     functions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // The names come from the vrl stdlib itself.
+    fn all_leaves_out_disabled_functions() {
+        let stdlib = vrl::stdlib::all();
+        // A misspelled or renamed entry would silently disable nothing.
+        for name in DISABLED_VRL_FUNCTIONS {
+            assert!(
+                stdlib.iter().any(|f| f.identifier() == *name),
+                "{name} is not a vrl stdlib function"
+            );
+        }
+
+        let functions = all();
+        for name in DISABLED_VRL_FUNCTIONS {
+            assert!(
+                !functions.iter().any(|f| f.identifier() == *name),
+                "{name} is in all()"
+            );
+        }
+    }
 }

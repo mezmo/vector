@@ -130,7 +130,10 @@ fn test_from_cue_example(category: &'static str, name: String, example: Example)
         skip_test,
     } = example;
 
-    let mut skip = skip_test.unwrap_or_else(|| SKIP_FUNCTION_EXAMPLES.contains(&name.as_str()));
+    let mut skip = skip_test.unwrap_or_else(|| {
+        SKIP_FUNCTION_EXAMPLES.contains(&name.as_str())
+            || vector_vrl_functions::DISABLED_VRL_FUNCTIONS.contains(&name.as_str())
+    });
 
     let object = match input {
         Some(event) => {

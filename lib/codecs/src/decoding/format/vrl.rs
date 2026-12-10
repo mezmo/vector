@@ -319,6 +319,27 @@ mod tests {
     }
 
     #[test]
+    fn disabled_vrl_functions_do_not_compile() {
+        for name in vector_vrl_functions::DISABLED_VRL_FUNCTIONS {
+            let error = VrlDeserializerConfig {
+                vrl: VrlDeserializerOptions {
+                    source: format!(".x = {name}()"),
+                    timezone: None,
+                },
+            }
+            .build()
+            .unwrap_err()
+            .to_string();
+            // "undefined function", not just any error: an argument error would
+            // mean the function is still in the set.
+            assert!(
+                error.contains("call to undefined function"),
+                "{name} still compiles in the vrl codec: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn test_abort() {
         let decoder = make_decoder("abort");
         let log_bytes = Bytes::from(r#"{ "message": "Hello VRL" }"#);
