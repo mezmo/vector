@@ -1,5 +1,12 @@
 ## Changelog
 
+## [10.1.8](https://github.com/mezmo/vector/compare/v10.1.7...v10.1.8) (2026-12-10)
+
+
+### Bug Fixes
+
+* **sinks**: block internal destinations in azure_blob sink [3c2b7ba](https://github.com/mezmo/vector/commit/3c2b7ba439938f100b2e2f0ecf57fc29ce0012e3) - kwabena [VM-2516](https://logdna.atlassian.net/browse/VM-2516)
+
 ## [10.1.7](https://github.com/mezmo/vector/compare/v10.1.6...v10.1.7) (2026-12-08)
 
 
