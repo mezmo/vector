@@ -283,11 +283,16 @@ impl BufferUsage {
 
     /// Installs a reporter for the configured stages which periodically reports buffer usage metrics.
     ///
-    /// Metrics are reported every 2 seconds.
+    /// Metrics are reported every 2 seconds. The reporter makes a final report and exits once every
+    /// [`BufferUsageHandle`] for its stages has been dropped, i.e. when the buffer itself is gone.
     ///
     /// The `buffer_id` should be a unique name -- ideally the `component_id` of the sink using this buffer -- but is
     /// not used for anything other than reporting, and so has no _requirement_ to be unique.
     pub fn install(self, buffer_id: &str) {
+        drop(self.spawn_reporter(buffer_id));
+    }
+
+    fn spawn_reporter(self, buffer_id: &str) -> tokio::task::JoinHandle<()> {
         let buffer_id = buffer_id.to_string();
         let span = self.span;
         let stages = self.stages;
@@ -297,6 +302,10 @@ impl BufferUsage {
             let mut interval = interval(Duration::from_secs(2));
             loop {
                 interval.tick().await;
+
+                // The reporter holds the only remaining reference once all handles are dropped. Nothing can
+                // create a new handle from here, so this check can't go back to `false`.
+                let buffer_dropped = stages.iter().all(|stage| Arc::strong_count(stage) == 1);
 
                 for stage in &stages {
                     let max_size = stage.max_size.get();
@@ -363,10 +372,14 @@ impl BufferUsage {
                         });
                     }
                 }
+
+                if buffer_dropped {
+                    break;
+                }
             }
         };
 
-        spawn_named(task.instrument(span.or_current()), task_name.as_str());
+        spawn_named(task.instrument(span.or_current()), task_name.as_str())
     }
 }
 
@@ -435,5 +448,36 @@ mod tests {
 
         increment_counter(&counter, u64::MAX);
         assert_eq!(counter.load(ORDERING), u64::MAX);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reporter_runs_while_handles_exist() {
+        let mut usage = BufferUsage::from_span(Span::none());
+        let handle = usage.add_stage(0);
+        let reporter = usage.spawn_reporter("test");
+
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(!reporter.is_finished());
+        drop(handle);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reporter_exits_after_handles_dropped() {
+        let mut usage = BufferUsage::from_span(Span::none());
+        let first = usage.add_stage(0);
+        let second = usage.add_stage(1);
+        let clone = first.clone();
+        let reporter = usage.spawn_reporter("test");
+
+        drop(first);
+        drop(second);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!reporter.is_finished(), "a cloned handle is still alive");
+
+        drop(clone);
+        tokio::time::timeout(Duration::from_secs(5), reporter)
+            .await
+            .expect("reporter should exit within one interval")
+            .expect("reporter task should not panic");
     }
 }
