@@ -480,4 +480,36 @@ mod tests {
             .expect("reporter should exit within one interval")
             .expect("reporter task should not panic");
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn reporter_reports_pending_updates_before_exiting() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let mut usage = BufferUsage::from_span(Span::none());
+        let handle = usage.add_stage(0);
+        let reporter = usage.spawn_reporter("test");
+
+        // Let the reporter take its first, immediate tick before recording anything.
+        tokio::task::yield_now().await;
+        handle.increment_received_event_count_and_byte_size(5, 100);
+        drop(handle);
+
+        tokio::time::timeout(Duration::from_secs(5), reporter)
+            .await
+            .expect("reporter should exit within one interval")
+            .expect("reporter task should not panic");
+
+        let received = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find(|(key, ..)| key.key().name() == "buffer_received_events_total")
+            .map(|(.., value)| value);
+        assert_eq!(
+            received,
+            Some(metrics_util::debugging::DebugValue::Counter(5))
+        );
+    }
 }
